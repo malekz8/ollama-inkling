@@ -59,3 +59,11 @@ cache -> critical pressure; fixed with a 512 MB cap (OLLAMA_INKLING_MLX_CACHE_MB
 KLD identical in every row (0.0062). Exact + router 8: KLD 0, top-1 100% -> bit-identical on real weights
 (141 ms/token, 104 fetched/token). Default set to router look-ahead, N 8. Skipped (user's call, for time):
 both 16, exact with the other settings.
+
+## Tiered KV, first real run (2026-11-21): blocked by prefill memory
+8K context, 1.2 GB expert budget, tiered (q8@1024, q4@3072, floor 4/3): both runs aborted by the watchdog
+(critical > 5 s) 2-3 s into the FIRST 1,024-token prefill chunk, before any tiering. Long prefill on real
+weights had never run before (earlier real runs: short prompts or single-token teacher forcing). Suspects,
+not yet verified: lazy graph keeps the whole chunk forward alive (expert segments loaded for prefill across
+48 visits; base-M5 dense fp32 attention-bias fallback ~0.8 GB per global visit at 8K x 1024). Fix first:
+per-visit eval barriers / memory accounting in long prefill, chunk sizing in the runner too.
