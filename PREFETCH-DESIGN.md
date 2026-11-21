@@ -46,3 +46,12 @@ decode, loop core. 3. Staging churn test (tiny pool, random prompts, no stale by
 (N 3-4, cooc warmed on a repeated prompt). 6. Stats + KLD `-prefetch` flag + `trace_tools.py cooc`.
 Then on real weights: `runs/inkling-kld -text runs/eval_text.txt -budget-mb 2000 -out runs/kld-eval
 -ref runs/kld-eval/ref.bin -policies threshold:weight:0.08,exact -prefetch off,router,cooc,both`.
+
+## Prior work (from the user's notes, 2026-11-21; from memory, not verified)
+Router look-ahead = Mixtral offloading (Eliseev & Mazur 2023, LRU + speculative next-layer gate). Online
+co-occurrence ~ MoE-Infinity (2024). Adaptive expert count ~ AdapMoE. Related: Pre-gated MoE (needs
+fine-tuning), ProMoE / ExpertFlow / SiDA-MoE (learned predictors), LLM in a Flash and PowerInfer (hot/cold
+weights from flash). Follow-up idea: HOBBIT-style low-bit fallback experts for low-weight misses instead of
+dropping them. Caveat here: experts are already ~2.5 bpw, so 1-bit copies with g64 scales are ~1.5 bpw,
+~4.8 GB for all 3,072 experts (does not fit beside the bank under the 8.5 GB cap); a subset (the most often
+dropped experts) or a shared low-rank fallback could be tested with the KLD tool.
