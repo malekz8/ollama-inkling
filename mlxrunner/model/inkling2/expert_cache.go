@@ -326,7 +326,6 @@ func (c *expertCache) endForward(hidden *mlx.Array, tokens int) *mlx.Array {
 		deps[i] = v.delta
 	}
 	out := mlx.Depends([]*mlx.Array{hidden}, deps)[0]
-	c.scope.Attach(deps...)
 	c.pending = append(c.pending, c.cur)
 	c.cur = nil
 	return out
@@ -454,7 +453,11 @@ func (c *expertCache) wantDelta() bool {
 }
 
 func (c *expertCache) addDelta(s *expertSlots, pass int, fast bool, indices, weights, absent *mlx.Array) {
-	c.cur = append(c.cur, visitDelta{layer: s.layer, pass: pass, fast: fast, delta: routeDelta(indices, weights, absent, c.experts)})
+	// Held from creation: each visit builds in its own function scope, and
+	// the delta is read after the forward ends.
+	delta := routeDelta(indices, weights, absent, c.experts)
+	c.scope.Attach(delta)
+	c.cur = append(c.cur, visitDelta{layer: s.layer, pass: pass, fast: fast, delta: delta})
 }
 
 // routeDelta counts routes and routing mass per expert, and the part of both

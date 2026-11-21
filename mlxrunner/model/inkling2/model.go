@@ -3,6 +3,8 @@ package inkling2
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
 	"slices"
 
 	"github.com/ollama/ollama/manifest"
@@ -261,10 +263,29 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 		if m.experts != nil {
 			m.experts.visit = i
 		}
-		if visit.pass > 0 {
-			messages = mixResiduals(previous, layer.MessageQueries, true)
+		// Each visit builds in its own function scope. The expert cache evaluates
+		// inside every visit (it reads the routing back), and without a scope
+		// every visit's evaluated intermediates stay held until the forward
+		// ends: ~1.16 GB per visit for a 1,024-token prefill. Only the residual
+		// stream leaves the scope; caches hold their own arrays.
+		out := mlx.ScopedArrays(func() []*mlx.Array {
+			if visit.pass > 0 {
+				messages = mixResiduals(previous, layer.MessageQueries, true)
+			}
+			next := layer.forward(state, messages, b, layerCaches, visit.layer%m.config.ResidualBlockSize == 0, visit.pass, m.config)
+			return append(slices.Clone(next.blocks), next.partial)
+		})
+		state = residualStream{blocks: out[:len(out)-1], partial: out[len(out)-1]}
+		if memLog && b.InputIDs.Dim(1) > 1 {
+			mlx.Eval(append(slices.Clone(state.blocks), state.partial)...)
+			copies := 0
+			if m.experts != nil {
+				copies = m.experts.bankCopies
+			}
+			slog.Info("Inkling2 prefill memory", "visit", i, "layer", visit.layer, "pass", visit.pass, "tokens", b.InputIDs.Dim(1),
+				"active_gb", float64(mlx.ActiveMemory())/1e9, "peak_gb", float64(mlx.PeakMemory())/1e9,
+				"cache_gb", float64(mlx.CacheMemory())/1e9, "bank_copies", copies)
 		}
-		state = layer.forward(state, messages, b, layerCaches, visit.layer%m.config.ResidualBlockSize == 0, visit.pass, m.config)
 	}
 	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), m.OutputNorm, m.config.NormEps)
 	if tieredBefore >= 0 {
@@ -349,3 +370,7 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 func selectMessage(inputs *mlx.Array, index int) *mlx.Array {
 	return inputs.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(index, index+1), mlx.Slice()).Squeeze(2)
 }
+
+// memLog (OLLAMA_INKLING_MEMLOG=1) evaluates each visit of a multi-token
+// forward and logs MLX memory, to find prefill memory growth.
+var memLog = os.Getenv("OLLAMA_INKLING_MEMLOG") == "1"
