@@ -433,8 +433,9 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 			return 0, total, err
 		}
 		if o.Progress != nil {
-			fmt.Fprintf(o.Progress, "  window %d/%d: %d tokens, %.0f ms/token so far\n", wi+1, len(o.windows()), len(w.ids),
-				float64(elapsed.Milliseconds())/math.Max(1, float64(total.Tokens)))
+			fmt.Fprintf(o.Progress, "  window %d/%d: %d tokens, %.0f ms/token so far (MLX active %.2f GB, cache %.2f GB, peak %.2f GB)\n", wi+1, len(o.windows()), len(w.ids),
+				float64(elapsed.Milliseconds())/math.Max(1, float64(total.Tokens)),
+				float64(mlx.ActiveMemory())/1e9, float64(mlx.CacheMemory())/1e9, float64(mlx.PeakMemory())/1e9)
 		}
 	}
 	return elapsed, total, nil

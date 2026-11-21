@@ -72,6 +72,14 @@ func nativePeakMemory() int {
 	return int(peak)
 }
 
+// SetCacheLimit caps the allocator's pool of freed buffers and returns the
+// previous limit. MLX frees the pool down to the limit as buffers return.
+func SetCacheLimit(limit int) int {
+	var previous C.size_t
+	mlxCheck(C.mlx_set_cache_limit(&previous, C.size_t(limit)))
+	return int(previous)
+}
+
 func ResetPeakMemory() {
 	priorPeak = 0
 	mlxCheck(C.mlx_reset_peak_memory())

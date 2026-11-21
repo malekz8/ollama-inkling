@@ -12,11 +12,19 @@ OLLAMA_INKLING_EXPERT_BUDGET_MB=$budget OLLAMA_INKLING_EXPERT_MODE=$mode \
 srv=$!
 echo "server pid $srv" >&2
 trap 'pkill -P $srv 2>/dev/null; kill $srv 2>/dev/null; exit 0' INT TERM
+# A short critical spike that settles is fine (user, 2026-11-21): stop only
+# after 5 consecutive critical readings, one second apart.
+critical=0
 while kill -0 $srv 2>/dev/null; do
   lvl=$(sysctl -n kern.memorystatus_vm_pressure_level)
   if [[ $lvl -ge 4 ]]; then
-    echo "$(date +%T) WATCHDOG: critical memory pressure, stopping server $srv" | tee -a "$log" >&2
-    pkill -P $srv; kill $srv; exit 3
+    critical=$((critical + 1))
+    if [[ $critical -ge 5 ]]; then
+      echo "$(date +%T) WATCHDOG: critical memory pressure for 5 s, stopping server $srv" | tee -a "$log" >&2
+      pkill -P $srv; kill $srv; exit 3
+    fi
+  else
+    critical=0
   fi
   sleep 1
 done

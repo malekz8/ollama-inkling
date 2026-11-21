@@ -28,6 +28,7 @@ const (
 	envExpertPromote    = "OLLAMA_INKLING_EXPERT_PROMOTE"
 	envExpertFastTokens = "OLLAMA_INKLING_EXPERT_FAST_TOKENS"
 	envFastPolicy       = "OLLAMA_INKLING_FAST_POLICY"
+	envMLXCacheMB       = "OLLAMA_INKLING_MLX_CACHE_MB"
 	envThresholdRule    = "OLLAMA_INKLING_THRESHOLD_RULE"
 	envThreshold        = "OLLAMA_INKLING_THRESHOLD"
 	envThresholdRenorm  = "OLLAMA_INKLING_THRESHOLD_RENORM"
@@ -64,11 +65,12 @@ func (m expertMode) String() string {
 
 func parseExpertMode(s string) (expertMode, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "fast":
+	case "fast":
 		return expertModeFast, nil
 	case "exact":
 		return expertModeExact, nil
-	case "threshold":
+	case "", "threshold":
+		// Default since 2026-11-21: KLD sweep on real weights (INKLING.md).
 		return expertModeThreshold, nil
 	}
 	return 0, fmt.Errorf("Inkling2 expert_mode %q: want exact, fast or threshold", s)

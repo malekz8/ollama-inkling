@@ -19,3 +19,30 @@ Conclusion: missing 11-19% of routing mass at every one of the 48 MoE visits per
 Fast mode is not usable at these budgets; next is a threshold mode (fetch only misses that carry weight),
 calibrated by teacher-forced KLD vs exact.
 `think:false` is not a bug: Inkling still thinks at effort "none" and the parser hides it.
+
+## Routing patterns (exact traces, 2 x ~1.5k tokens, synthetic texts; `trace-analysis.txt`)
+- Flat weights: mean top-1 0.24 ... top-8 0.066; ~6.9 experts for 90% of a token's mass. Dropping is costly.
+- Strong temporal reuse: P(e at t+1 | e at t) 0.41 (random 0.06); 45% of uses reuse distance 1, 78% <= 8 tokens.
+  Working set 16 tokens ~3.5 GB, 64 tokens ~5.4 GB, 256 tokens ~6.3 GB (all layers).
+- Loop passes share experts: p0-p1 overlap 0.59, p1-p2 0.57, p0-p2 0.45 (same bank, reuse is free).
+- Cross-layer predictability: co-occurrence of visit v predicts visit v+1: recall@16 0.61 (mass 0.65) vs 0.32
+  frequency baseline -> exactness-preserving prefetch of the next visit's likely experts.
+- Hot sets move between texts: top-16 Jaccard 0.19 between halves -> adaptive refill beats a static plan.
+
+## What-if replay (eval trace, calib trace for plans; `whatif.txt`, `whatif.jsonl`)
+Exact fetches/token, adaptive LRU: 1.5 GB 104 | 2.5 GB 67 | 4 GB 39 | 5.5 GB 25 (static sets 2-3x worse).
+At 2.5 GB: weight 0.05 -> 59 fetches (0.7% mass dropped/visit); weight 0.08 -> 41 (3.5%); rank 7 -> 56 (1.5%).
+
+## KLD sweep (teacher-forced, eval_text 1,528 tokens, 2 GB budget, exact reference; runs/kld-eval/results.jsonl)
+| policy | mean KLD | p95 | top-1 | dNLL | fetch/t | ms/t |
+|---|---|---|---|---|---|---|
+| weight 0.03 | 0.0018 | 0.008 | 99.1% | -0.003 | 81 | 153 |
+| weight 0.05 | 0.0033 | 0.012 | 98.2% | -0.004 | 73 | 145 |
+| weight 0.065 | 0.0043 | 0.017 | 98.6% | -0.007 | 64 | 134 |
+| weight 0.08 | 0.0058 | 0.024 | 98.2% | -0.001 | 52 | 124 |
+| weight 0.1 | 0.0108 | 0.045 | 97.3% | +0.006 | 37 | 112 |
+| mass 0.03 / 0.06 / 0.1 | 0.0021 / 0.0032 / 0.0052 | | | | 82 / 73 / 57 | 152 / 146 / 128 |
+| rank 7 / 6 | 0.0044 / 0.0062 | | | | 69 / 56 | 139 / 128 |
+| weight 0.05 / 0.08 renorm | 0.0042 / 0.0090 | | | | 73 / 53 | 143 / 123 |
+Default set to threshold weight 0.08 (knee). Renormalisation hurts. First attempt aborted: uncapped MLX buffer
+cache -> critical pressure; fixed with a 512 MB cap (OLLAMA_INKLING_MLX_CACHE_MB).

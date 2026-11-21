@@ -76,12 +76,19 @@ func pressureName(level uint32) string {
 // watchdog polls the memory pressure level and exits the process at
 // critical (4): MLX state cannot be released safely from another goroutine,
 // and exiting frees everything at once.
+// criticalHold is how long critical memory pressure must last before the
+// watchdog aborts.
+const criticalHold = 5 * time.Second
+
 func watchdog(every time.Duration) (stop func()) {
 	done := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		last := uint32(1)
+		// A short critical spike that settles is acceptable (user, 2026-11-21);
+		// abort only when pressure stays critical for criticalHold.
+		var criticalSince time.Time
 		for {
 			select {
 			case <-done:
@@ -93,8 +100,14 @@ func watchdog(every time.Duration) (stop func()) {
 				continue
 			}
 			if level >= 4 {
-				fmt.Fprintf(os.Stderr, "%s WATCHDOG: memory pressure critical (level %d), aborting\n", time.Now().Format(time.TimeOnly), level)
-				os.Exit(3)
+				if criticalSince.IsZero() {
+					criticalSince = time.Now()
+				} else if time.Since(criticalSince) >= criticalHold {
+					fmt.Fprintf(os.Stderr, "%s WATCHDOG: memory pressure critical for %s (level %d), aborting\n", time.Now().Format(time.TimeOnly), criticalHold, level)
+					os.Exit(3)
+				}
+			} else {
+				criticalSince = time.Time{}
 			}
 			if level != last {
 				fmt.Fprintf(os.Stderr, "%s memory pressure %s (level %d)\n", time.Now().Format(time.TimeOnly), pressureName(level), level)
