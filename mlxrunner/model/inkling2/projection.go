@@ -13,7 +13,7 @@ const shortTargetRows = 8
 // differently, and the routed experts can amplify that difference. Flatten
 // requests before partitioning the rows so joining a batch cannot change the
 // kernel either. Larger prefill forwards keep the usual projection path.
-func projectTarget(projection *nn.Linear, x *mlx.Array) *mlx.Array {
+func projectTarget(projection nn.LinearLayer, x *mlx.Array) *mlx.Array {
 	if x.NumDims() != 3 || x.Dim(1) > shortTargetRows {
 		return projection.Forward(x)
 	}

@@ -23,12 +23,13 @@ type targetModel struct {
 	tok       *tokenizer.Tokenizer
 	Vision    *visionEncoder
 	draftTaps []int
+	skipped   []string
 
-	Embed         *nn.Embedding
+	Embed         nn.EmbeddingLayer
 	EmbedNorm     *mlx.Array
 	OutputNorm    *mlx.Array
 	OutputQuery   *mlx.Array
-	Output        *nn.Linear
+	Output        nn.LinearLayer
 	CompactOutput *mlx.Array
 	fp32Output    bool
 	Layers        []decoderLayer
@@ -91,7 +92,10 @@ func newModel(root *model.Root) (model.Model, error) {
 	}
 
 	m := &targetModel{config: cfg.Text, plan: plan, tok: tok}
-	if cfg.Vision != nil {
+	oq, skipped := oqManifestLayout(root.Manifest.TensorLayers())
+	m.skipped = skipped
+	// The oQ layout is loaded as text only, without the vision encoder.
+	if cfg.Vision != nil && !oq {
 		if err := cfg.Vision.validate(); err != nil {
 			return nil, err
 		}
@@ -127,6 +131,9 @@ func newModel(root *model.Root) (model.Model, error) {
 	}
 	return m, nil
 }
+
+// SkippedTensorNames leaves the unused vision tower of an oQ checkpoint unloaded.
+func (m *targetModel) SkippedTensorNames() []string { return m.skipped }
 
 func (m *targetModel) MaxContextLength() int           { return m.config.Context }
 func (m *targetModel) Tokenizer() *tokenizer.Tokenizer { return m.tok }

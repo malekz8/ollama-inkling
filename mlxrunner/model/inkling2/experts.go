@@ -14,11 +14,26 @@ type expertBank struct {
 	BlockScales *mlx.Array
 	Maxima      *mlx.Array
 	Denominator *mlx.Array
+
+	// Affine banks (oQ checkpoints) keep a BF16 scale and bias per group of
+	// GroupSize input columns in BlockScales and Biases. Bits is zero otherwise.
+	Biases    *mlx.Array
+	Bits      int
+	GroupSize int
 }
+
+func (e expertBank) affine() bool { return e.Bits != 0 }
 
 // inputRows gathers the gate/up activations after quantization, so each
 // token's activation is quantized once even when several experts use it.
 func (e expertBank) project(x, indices, inputRows *mlx.Array, grouped bool) *mlx.Array {
+	if e.affine() {
+		if inputRows != nil {
+			x = mlx.Take(x, inputRows, 0)
+		}
+		result := mlx.GatherQMM(x, e.Weight, e.BlockScales, e.Biases, nil, indices, true, e.GroupSize, e.Bits, "affine", nil, grouped)
+		return result.AsType(x.DType())
+	}
 	if e.BlockScales == nil {
 		return mlx.GatherMM(x, e.Weight.Transpose(0, 2, 1), nil, indices, false)
 	}
@@ -114,7 +129,9 @@ func (e routedExperts) forward(x *mlx.Array) *mlx.Array {
 	// The Metal grouped gather reuses each expert when there are at least
 	// four routes per expert on average. Keep short target verification rows
 	// on the width-stable path even if multiple requests share a batch.
-	grouped := e.GateUp.Maxima != nil && e.Down.Maxima != nil &&
+	// Affine banks use the same sorted gather as NVFP4 banks.
+	sortable := (e.GateUp.Maxima != nil && e.Down.Maxima != nil) || (e.GateUp.affine() && e.Down.affine())
+	grouped := sortable &&
 		tokens >= 64 && batch*tokens*e.topK/e.Router.Dim(0) >= 4 && mlx.MetalIsAvailable()
 	return e.combine(flat, indices, weights, grouped).Reshape(batch, tokens, width)
 }

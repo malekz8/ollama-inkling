@@ -10,8 +10,8 @@ import (
 )
 
 type selfAttention struct {
-	Query, Key, Value, Output *nn.Linear
-	Relative, Gate, Sink      *nn.Linear
+	Query, Key, Value, Output nn.LinearLayer
+	Relative, Gate, Sink      nn.LinearLayer
 	PositionProjection        *mlx.Array
 	QueryScale, RelativeScale *mlx.Array
 	KeyConv, ValueConv        shortConv

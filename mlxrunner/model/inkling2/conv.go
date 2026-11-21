@@ -12,7 +12,7 @@ import (
 
 type shortConv struct {
 	Weight  *mlx.Array // [taps, channels]
-	Dynamic *nn.Linear
+	Dynamic nn.LinearLayer
 	heads   int
 }
 

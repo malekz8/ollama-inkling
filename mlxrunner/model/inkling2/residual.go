@@ -63,10 +63,10 @@ func (s residualStream) afterAttention(attention *mlx.Array, boundary bool) resi
 }
 
 type messageGate struct {
-	Down       *nn.Linear
-	Gain       *nn.Linear
-	Forget     *nn.Linear
-	GainForget *nn.Linear
+	Down       nn.LinearLayer
+	Gain       nn.LinearLayer
+	Forget     nn.LinearLayer
+	GainForget nn.LinearLayer
 }
 
 func (g messageGate) apply(input, message *mlx.Array) *mlx.Array {

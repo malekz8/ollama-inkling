@@ -11,6 +11,9 @@ import (
 const textPrefix = "model.llm."
 
 func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
+	if isOQLayout(tensors) {
+		return m.loadOQWeights(tensors)
+	}
 	reader := weightReader{tensors: tensors}
 	c := m.config
 	embedding := reader.tensor(textPrefix+"embed.weight", c.VocabSize, c.HiddenSize)
@@ -22,18 +25,7 @@ func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 		return reader.err
 	}
 	m.Embed = nn.NewEmbedding(embedding)
-	// Retain complete BF16 tiles beside the FP32 fallback for short projections.
-	const compactVocab = 200058
-	const paddedVocab = (compactVocab + 7) / 8 * 8
-	if m.fp32Output && c.UnpaddedVocab == compactVocab && c.HiddenSize == 2304 &&
-		output.DType() == mlx.DTypeBFloat16 && output.Dim(0) >= paddedVocab && mlx.SupportsBF16WeightMatmul() {
-		m.CompactOutput = output.Slice(mlx.Slice(0, paddedVocab), mlx.Slice())
-	}
-	output = output.Slice(mlx.Slice(0, c.UnpaddedVocab), mlx.Slice())
-	if m.fp32Output {
-		output = output.AsType(mlx.DTypeFloat32)
-	}
-	m.Output = nn.NewLinear(output, nil)
+	m.setDenseOutput(output)
 
 	var queries, kvQueries *mlx.Array
 	if c.Loop != nil {
@@ -55,6 +47,23 @@ func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 		reader.vision(m.Vision, c.HiddenSize)
 	}
 	return reader.err
+}
+
+// setDenseOutput installs an unquantized vocabulary projection.
+func (m *targetModel) setDenseOutput(output *mlx.Array) {
+	c := m.config
+	// Retain complete BF16 tiles beside the FP32 fallback for short projections.
+	const compactVocab = 200058
+	const paddedVocab = (compactVocab + 7) / 8 * 8
+	if m.fp32Output && c.UnpaddedVocab == compactVocab && c.HiddenSize == 2304 &&
+		output.DType() == mlx.DTypeBFloat16 && output.Dim(0) >= paddedVocab && mlx.SupportsBF16WeightMatmul() {
+		m.CompactOutput = output.Slice(mlx.Slice(0, paddedVocab), mlx.Slice())
+	}
+	output = output.Slice(mlx.Slice(0, c.UnpaddedVocab), mlx.Slice())
+	if m.fp32Output {
+		output = output.AsType(mlx.DTypeFloat32)
+	}
+	m.Output = nn.NewLinear(output, nil)
 }
 
 type weightReader struct {
@@ -124,25 +133,33 @@ func (r *weightReader) layer(c textConfig, index int, local bool, queries, kvQue
 		kv := kvQueries.Slice(mlx.Slice(row, row+2), mlx.Slice())
 		ffn := queries.Slice(mlx.Slice(row+1, row+2), mlx.Slice())
 		layer.MessageQueries = mlx.Concatenate([]*mlx.Array{q, kv, ffn}, 0)
-		for i, name := range []string{"attn", "k", "v", "mlp"} {
+		for i, name := range loopInputs {
 			stem := prefix + "controllers." + name + "."
-			gate := messageGate{
-				Down:   r.linear(stem+"down_weight", c.Loop.GateRank, 2*c.HiddenSize),
-				Gain:   r.linear(stem+"gain_weight", c.HiddenSize, c.Loop.GateRank),
-				Forget: r.linear(stem+"forget_weight", c.HiddenSize, c.Loop.GateRank),
-			}
+			down := r.tensor(stem+"down_weight", c.Loop.GateRank, 2*c.HiddenSize)
+			gain := r.tensor(stem+"gain_weight", c.HiddenSize, c.Loop.GateRank)
+			forget := r.tensor(stem+"forget_weight", c.HiddenSize, c.Loop.GateRank)
 			if r.err == nil {
-				gate.Gain.Weight = gate.Gain.Weight.AsType(mlx.DTypeFloat32)
-				gate.Forget.Weight = gate.Forget.Weight.AsType(mlx.DTypeFloat32)
-				if mlx.SupportsPackedController() && c.Loop.GateRank == 64 && c.HiddenSize == 2304 {
-					gate.GainForget = nn.NewLinear(mlx.Concatenate([]*mlx.Array{gate.Gain.Weight, gate.Forget.Weight}, 0), nil)
-					gate.Gain, gate.Forget = nil, nil
-				}
+				layer.MessageProjections[i] = newMessageGate(c, down, gain, forget)
 			}
-			layer.MessageProjections[i] = gate
 		}
 	}
 	return layer
+}
+
+// loopInputs orders the controlled inputs of a looped layer visit.
+var loopInputs = []string{"attn", "k", "v", "mlp"}
+
+// newMessageGate builds a loop controller from its down [rank, 2H] and its
+// gain and forget [H, rank] projections.
+func newMessageGate(c textConfig, down, gain, forget *mlx.Array) messageGate {
+	gain, forget = gain.AsType(mlx.DTypeFloat32), forget.AsType(mlx.DTypeFloat32)
+	gate := messageGate{Down: nn.NewLinear(down, nil)}
+	if mlx.SupportsPackedController() && c.Loop.GateRank == 64 && c.HiddenSize == 2304 {
+		gate.GainForget = nn.NewLinear(mlx.Concatenate([]*mlx.Array{gain, forget}, 0), nil)
+	} else {
+		gate.Gain, gate.Forget = nn.NewLinear(gain, nil), nn.NewLinear(forget, nil)
+	}
+	return gate
 }
 
 func (r *weightReader) attention(c textConfig, prefix string, local bool) selfAttention {

@@ -151,9 +151,17 @@ func (d *draft) LoadWeights(tensors map[string]*mlx.Array) error {
 
 	// Fold the latent projection into the shared target head once. Both source
 	// matrices retain their original BF16 values, with FP32 accumulation.
-	output := d.target.Output.Weight.AsType(mlx.DTypeFloat32)
-	foldWeight := output.Matmul(latent.Weight.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16)
-	foldBias := output.Matmul(latent.Bias.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16)
+	var foldWeight, foldBias *mlx.Array
+	if dense, ok := d.target.Output.(*nn.Linear); ok {
+		output := dense.Weight.AsType(mlx.DTypeFloat32)
+		foldWeight = output.Matmul(latent.Weight.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16)
+		foldBias = output.Matmul(latent.Bias.AsType(mlx.DTypeFloat32)).AsType(mlx.DTypeBFloat16)
+	} else {
+		// A quantized head is never dequantized as a whole. Project the
+		// latent columns through it instead: (O W)^T = (W^T) O^T.
+		foldWeight = d.target.Output.Forward(latent.Weight.Transpose(1, 0)).Transpose(1, 0).AsType(mlx.DTypeBFloat16)
+		foldBias = d.target.Output.Forward(latent.Bias.Reshape(1, -1)).Reshape(-1).AsType(mlx.DTypeBFloat16)
+	}
 	d.Folded = nn.NewLinear(foldWeight, foldBias)
 	d.target.draftTaps = slices.Clone(c.Taps)
 	return nil
@@ -289,7 +297,10 @@ func (d *draft) Unembed(h *mlx.Array) *mlx.Array {
 			return logits.AsType(mlx.DTypeBFloat16)
 		}
 	}
-	return hidden.AsType(mlx.DTypeFloat32).Matmul(d.target.Output.Weight.AsType(mlx.DTypeFloat32).Transpose(1, 0)).AsType(mlx.DTypeBFloat16)
+	if dense, ok := d.target.Output.(*nn.Linear); ok {
+		return hidden.AsType(mlx.DTypeFloat32).Matmul(dense.Weight.AsType(mlx.DTypeFloat32).Transpose(1, 0)).AsType(mlx.DTypeBFloat16)
+	}
+	return d.target.Output.Forward(hidden).AsType(mlx.DTypeBFloat16)
 }
 
 func (d *draft) Select(h, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array) {
