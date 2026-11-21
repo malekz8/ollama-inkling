@@ -147,3 +147,21 @@ RAM gate allowed only ~3.3 GB (5.8 GB reclaimable with other apps open), so the 
   settings match; each policy starts from the load-time slots (`SetExpertPolicy` resets banks and counters).
   Output: `<out>/results.jsonl` + table. KLD = KL(exact || policy) over top-256 + one tail bucket (a lower bound,
   exact when the tail is tiny; `ref_tail_mass_mean` reports it).
+
+## Next-visit expert prefetch (2026-11-21, uncommitted, tiny-model tests only; design: PREFETCH-DESIGN.md)
+- Code: `expert_prefetch.go` (predictors, staging pool, cooc table, stats), store priority queue in `expert_store.go`.
+  Exact and threshold modes only. Env: `OLLAMA_INKLING_PREFETCH=off|router|cooc|both` (default both), `_N` 16,
+  `_DEPTH` 1, `_MB` 128 (staging pool, all its buffers), `_COOC` warm start from
+  `python3 -I runs/trace_tools.py cooc <trace> --depth 1 --out cooc.json`. Cooc counts halve every 128 tokens.
+- Prefetch never changes residency or threshold decisions (a staged expert is still a miss and is written to a slot only
+  when the visit needs it), so logits are bit identical to prefetch off (tests). Router look-ahead scores and the routing
+  weights are evaluated in the visit's existing sync. Readers serve on-demand reads first and run at most readers-1
+  prefetch reads at once; an on-demand read takes over a queued prefetch of the same expert or waits for a running one;
+  queued prefetches for visits already run, and all queued at a new forward, are cancelled.
+- Stats (`ExpertCacheStats.ReadWait`, `.PrefetchStats`; KLD JSON): read wait, prefetch reads/MB, staged hits (finished,
+  in flight, taken over), wasted reads (left the pool unused), pool-full skips, predicted per visit, recall of the read
+  misses per predictor (count, mass). `inkling-kld -prefetch off,router,cooc,both -prefetch-n 8,16` runs every policy once
+  per setting (reference without prefetch); `-prefetch-depth`, `-prefetch-cooc`, `-prefetch-mb`.
+- Tiny-model benchmark (`INKLING_PREFETCH_BENCH=1 go test -run TestPrefetchLatency -v`, 2 ms per read, 3 slots, cooc
+  warmed on the same prompt): exact 72.9 ms/token off -> 26.1 both:3, 19.5 both:4:2; read wait 16.8 -> 4.3 / 2.5 ms/token.
+  Real-weights numbers are still to be measured.

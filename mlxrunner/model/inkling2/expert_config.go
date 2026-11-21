@@ -33,6 +33,11 @@ const (
 	envThreshold        = "OLLAMA_INKLING_THRESHOLD"
 	envThresholdRenorm  = "OLLAMA_INKLING_THRESHOLD_RENORM"
 	envRouteTrace       = "OLLAMA_INKLING_ROUTE_TRACE"
+	envPrefetch         = "OLLAMA_INKLING_PREFETCH"
+	envPrefetchN        = "OLLAMA_INKLING_PREFETCH_N"
+	envPrefetchDepth    = "OLLAMA_INKLING_PREFETCH_DEPTH"
+	envPrefetchMB       = "OLLAMA_INKLING_PREFETCH_MB"
+	envPrefetchCooc     = "OLLAMA_INKLING_PREFETCH_COOC"
 
 	// expertModeParameter is the Modelfile parameter (PARAMETER expert_mode
 	// exact|fast) read from the model's params layer at load.
@@ -101,6 +106,8 @@ type expertCacheConfig struct {
 	// RouteTrace appends one binary record per (token row, MoE visit) to
 	// this file (see route_trace.go).
 	RouteTrace string
+	// Prefetch configures next-visit expert prefetch (expert_prefetch.go).
+	Prefetch prefetchConfig
 }
 
 type fastPolicy int
@@ -134,7 +141,7 @@ func (p fastPolicy) String() string {
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig()}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):
@@ -243,6 +250,17 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 	}
 	cfg.RouteLog = os.Getenv(envRouteLog)
 	cfg.RouteTrace = os.Getenv(envRouteTrace)
+	if cfg.Prefetch.Predictor, err = parsePrefetchPredictor(os.Getenv(envPrefetch)); err != nil {
+		return cfg, false, err
+	}
+	cfg.Prefetch.CoocPath = os.Getenv(envPrefetchCooc)
+	if v := os.Getenv(envPrefetchMB); v != "" {
+		mb, err := strconv.ParseFloat(v, 64)
+		if err != nil || mb < 0 {
+			return cfg, false, fmt.Errorf("%s=%q: want megabytes", envPrefetchMB, v)
+		}
+		cfg.Prefetch.PoolBytes = int64(mb * 1e6)
+	}
 	for _, setting := range []struct {
 		name string
 		dst  *int
@@ -252,6 +270,8 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 		{envExpertReaders, &cfg.Readers, 1},
 		{envExpertPromote, &cfg.Promote, 0},
 		{envExpertFastTokens, &cfg.FastTokens, 0},
+		{envPrefetchN, &cfg.Prefetch.N, 1},
+		{envPrefetchDepth, &cfg.Prefetch.Depth, 1},
 	} {
 		if v := os.Getenv(setting.name); v != "" {
 			n, err := strconv.Atoi(v)

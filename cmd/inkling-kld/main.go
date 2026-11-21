@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,8 +37,9 @@ import (
 
 type options struct {
 	model, text, tokens, out, ref, plan, trace, policies string
-	ctx, prefill, topK, maxTokens                        int
-	budgetMB, marginGB, scratchMB                        float64
+	prefetch, prefetchN, prefetchCooc                    string
+	ctx, prefill, topK, maxTokens, prefetchDepth         int
+	budgetMB, marginGB, scratchMB, prefetchMB            float64
 	dryRun                                               bool
 }
 
@@ -58,6 +60,11 @@ func main() {
 	flag.StringVar(&o.trace, "trace", "", "route trace file (sets OLLAMA_INKLING_ROUTE_TRACE); records every policy run")
 	flag.Float64Var(&o.marginGB, "margin-gb", 2.5, "RAM gate: reclaimable memory that must stay free")
 	flag.Float64Var(&o.scratchMB, "scratch-mb", 800, "RAM gate: MLX scratch and load-time buffers")
+	flag.StringVar(&o.prefetch, "prefetch", "", "comma-separated prefetch settings, each policy runs once per setting: off, router, cooc, both[:N[:depth]] (default: OLLAMA_INKLING_PREFETCH, else both)")
+	flag.StringVar(&o.prefetchN, "prefetch-n", "", "comma-separated N for settings that do not give one, e.g. 8,16 (default 16)")
+	flag.IntVar(&o.prefetchDepth, "prefetch-depth", 0, "visits ahead for settings that do not give it (default 1)")
+	flag.StringVar(&o.prefetchCooc, "prefetch-cooc", "", "co-occurrence warm start from trace_tools.py cooc (sets OLLAMA_INKLING_PREFETCH_COOC)")
+	flag.Float64Var(&o.prefetchMB, "prefetch-mb", 0, "staging pool MB (sets OLLAMA_INKLING_PREFETCH_MB; default 128); the RAM gate counts it")
 	flag.BoolVar(&o.dryRun, "dry-run", false, "check the RAM gate and the inputs, do not load the model")
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -79,6 +86,10 @@ func run(o options) error {
 		}
 		policies = append(policies, p)
 	}
+	prefetch, err := parsePrefetch(o)
+	if err != nil {
+		return err
+	}
 	if (o.text == "") == (o.tokens == "") {
 		return fmt.Errorf("give exactly one of -text and -tokens")
 	}
@@ -96,6 +107,17 @@ func run(o options) error {
 	if o.trace != "" {
 		os.Setenv("OLLAMA_INKLING_ROUTE_TRACE", o.trace)
 	}
+	if o.prefetchCooc != "" {
+		os.Setenv("OLLAMA_INKLING_PREFETCH_COOC", o.prefetchCooc)
+	}
+	if o.prefetchMB > 0 {
+		os.Setenv("OLLAMA_INKLING_PREFETCH_MB", fmt.Sprint(o.prefetchMB))
+	}
+	poolMB := 128.0
+	if v, err := strconv.ParseFloat(os.Getenv("OLLAMA_INKLING_PREFETCH_MB"), 64); err == nil && v >= 0 {
+		poolMB = v
+	}
+	o.scratchMB += poolMB
 
 	if level, err := pressureLevel(); err == nil && level >= 2 {
 		return fmt.Errorf("memory pressure is already %s (level %d); free memory first", pressureName(level), level)
@@ -114,10 +136,45 @@ func run(o options) error {
 		return err
 	}
 	defer worker.Stop(context.Background(), mlx.ClearCache)
-	return worker.Do(context.Background(), func() error { return evaluate(o, policies) })
+	return worker.Do(context.Background(), func() error { return evaluate(o, policies, prefetch) })
 }
 
-func evaluate(o options, policies []inkling2.ExpertPolicy) error {
+// parsePrefetch expands -prefetch over -prefetch-n: "off" runs once, a
+// setting with its own N once, the others once per N.
+func parsePrefetch(o options) ([]inkling2.PrefetchSetting, error) {
+	ns := []int{0}
+	if strings.TrimSpace(o.prefetchN) != "" {
+		ns = nil
+		for _, f := range strings.Split(o.prefetchN, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(f))
+			if err != nil || n < 1 {
+				return nil, fmt.Errorf("-prefetch-n %q: want integers >= 1", o.prefetchN)
+			}
+			ns = append(ns, n)
+		}
+	}
+	var out []inkling2.PrefetchSetting
+	seen := map[string]bool{}
+	for _, spec := range strings.Split(o.prefetch, ",") {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		for _, n := range ns {
+			p, err := inkling2.ParsePrefetchSetting(spec, n, o.prefetchDepth)
+			if err != nil {
+				return nil, err
+			}
+			if !seen[p.String()] {
+				seen[p.String()] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out, nil
+}
+
+func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.PrefetchSetting) error {
 	tf, err := inkling2.OpenTeacherForced(o.model)
 	if err != nil {
 		return err
@@ -161,7 +218,7 @@ func evaluate(o options, policies []inkling2.ExpertPolicy) error {
 	}
 	fmt.Fprintf(os.Stderr, "RAM gate: need %.2f GB (weights %.2f + experts %.2f + KV %.2f + scratch %.2f + margin %.2f), reclaimable %.2f GB\n",
 		gb(g.need()), gb(g.fixed), gb(g.budget), gb(g.kv), gb(g.scratch), gb(g.margin), gb(g.reclaimable))
-	fmt.Fprintf(os.Stderr, "input: %d documents, %d tokens, context %d, prefill %d, %d policies after the reference\n", len(docs), total, o.ctx, o.prefill, len(policies))
+	fmt.Fprintf(os.Stderr, "input: %d documents, %d tokens, context %d, prefill %d, %d policies x %d prefetch settings after the reference\n", len(docs), total, o.ctx, o.prefill, len(policies), max(1, len(prefetch)))
 	if !g.ok() {
 		return fmt.Errorf("RAM gate refused: %.2f GB reclaimable < %.2f GB needed; quit other apps or lower -budget-mb", gb(g.reclaimable), gb(g.need()))
 	}
@@ -187,15 +244,15 @@ func evaluate(o options, policies []inkling2.ExpertPolicy) error {
 	stamp := time.Now().UTC().Format(time.RFC3339)
 	var results []inkling2.PolicyResult
 	err = tf.Run(inkling2.TeacherForcedOptions{
-		Docs: docs, Context: o.ctx, Prefill: o.prefill, TopK: o.topK, RefPath: o.ref, Policies: policies, Progress: os.Stderr,
+		Docs: docs, Context: o.ctx, Prefill: o.prefill, TopK: o.topK, RefPath: o.ref, Policies: policies, Prefetch: prefetch, Progress: os.Stderr,
 	}, func(r inkling2.PolicyResult) error {
 		results = append(results, r)
 		line := map[string]any{"time": stamp, "model": o.model, "input": input, "ctx": o.ctx, "prefill": o.prefill, "plan": o.plan}
 		data, _ := json.Marshal(r)
 		json.Unmarshal(data, &line)
 		data, _ = json.Marshal(line)
-		fmt.Fprintf(os.Stderr, "%s: kld mean %.4g p95 %.4g, top-1 %.3f, %.1f fetched/token, %.0f ms/token\n",
-			r.Policy, r.KLDMean, r.KLDP95, r.Top1Agree, r.Fetched, r.MsPerToken)
+		fmt.Fprintf(os.Stderr, "%s prefetch %s: kld mean %.4g p95 %.4g, top-1 %.3f, %.1f fetched/token, %.0f ms/token (read wait %.1f), %.1f prefetch reads, %.1f staged hits, %.1f wasted per token\n",
+			r.Policy, r.Prefetch, r.KLDMean, r.KLDP95, r.Top1Agree, r.Fetched, r.MsPerToken, r.ReadWaitMs, r.PrefetchReads, r.StagedHits+r.InflightHits+r.Takeovers, r.WastedReads)
 		_, err := f.Write(append(data, '\n'))
 		return err
 	})
@@ -231,15 +288,17 @@ func printSummary(results []inkling2.PolicyResult) {
 	if len(results) == 0 {
 		return
 	}
-	fmt.Printf("\n%-28s %9s %9s %9s %9s %7s %9s %8s %8s %9s %8s\n", "policy", "kld_mean", "kld_p50", "kld_p95", "kld_max", "top1", "dNLL", "fetch/t", "drop/t", "dmass/vis", "ms/tok")
+	fmt.Printf("\n%-28s %-12s %9s %9s %9s %7s %9s %8s %8s %8s %8s %8s %8s %8s %7s\n", "policy", "prefetch", "kld_mean", "kld_p95", "kld_max", "top1", "dNLL",
+		"fetch/t", "drop/t", "ms/tok", "wait/t", "pfrd/t", "hit/t", "waste/t", "recall")
 	for _, r := range results {
 		name := r.Policy
 		if r.Reference {
 			name += " (reference)"
 		}
-		fmt.Printf("%-28s %9.4g %9.4g %9.4g %9.4g %7.4f %+9.4f %8.1f %8.2f %9.4f %8.1f\n", name, r.KLDMean, r.KLDP50, r.KLDP95, r.KLDMax,
-			r.Top1Agree, r.NLLDelta, r.Fetched, r.Dropped, r.DroppedPerVis, r.MsPerToken)
+		fmt.Printf("%-28s %-12s %9.4g %9.4g %9.4g %7.4f %+9.4f %8.1f %8.2f %8.1f %8.1f %8.1f %8.1f %8.1f %7.3f\n", name, r.Prefetch, r.KLDMean, r.KLDP95, r.KLDMax,
+			r.Top1Agree, r.NLLDelta, r.Fetched, r.Dropped, r.MsPerToken, r.ReadWaitMs, r.PrefetchReads, r.StagedHits+r.InflightHits+r.Takeovers, r.WastedReads, r.RecallPrefetch)
 	}
+	fmt.Println("wait/t: ms waited for expert bytes; pfrd/t: prefetch reads; hit/t: misses served by prefetch; waste/t: prefetch reads unused; recall: share of read misses predicted (-1: none)")
 	r := results[0]
 	fmt.Printf("%d positions, reference top-%d (mean tail mass %.2g), budget %.0f MB (%d slots)\n", r.Positions, r.RefTopK, r.RefTailMass, r.BudgetMB, r.Slots)
 }

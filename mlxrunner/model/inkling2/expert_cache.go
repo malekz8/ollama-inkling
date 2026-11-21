@@ -42,6 +42,12 @@ type ExpertCacheStats struct {
 	TokenVisits uint64
 	Dropped     uint64
 	DroppedMass float64
+	// ReadWait is the time visits waited for missing experts' bytes (reads
+	// or prefetches in flight) before their slot writes.
+	ReadWait time.Duration
+	// Prefetch is the prefetch setting and PrefetchStats its counters.
+	Prefetch      string
+	PrefetchStats prefetchStats
 }
 
 // PerToken divides a counter by the tokens forwarded.
@@ -74,6 +80,11 @@ func (s ExpertCacheStats) LogValue() slog.Value {
 		slog.Float64("miss_mass", s.MissMass),
 		slog.Float64("route_mass", s.RouteMass),
 		slog.Float64("read_mb", float64(s.BytesRead)/1e6),
+		slog.Float64("read_wait_ms_per_token", s.PerToken(float64(s.ReadWait.Microseconds())/1e3)),
+		slog.String("prefetch", s.Prefetch),
+		slog.Float64("prefetch_reads_per_token", s.PerToken(float64(s.PrefetchStats.Reads))),
+		slog.Float64("staged_hits_per_token", s.PerToken(float64(s.PrefetchStats.StagedHits+s.PrefetchStats.InflightHit+s.PrefetchStats.Takeovers))),
+		slog.Float64("wasted_reads_per_token", s.PerToken(float64(s.PrefetchStats.Wasted))),
 		slog.Uint64("loads", s.Loads),
 		slog.Int("slots", s.Slots),
 		slog.Float64("slot_mb", float64(s.SlotBytes)/1e6),
@@ -129,6 +140,12 @@ type expertCache struct {
 	statsMu sync.Mutex
 	stats   ExpertCacheStats
 
+	// model and visit (the plan index of the running visit) serve the
+	// prefetcher.
+	model *targetModel
+	visit int
+	pf    *prefetcher
+
 	log   *routeLog
 	trace *routeTrace
 	hook  func(routeEvent)
@@ -150,6 +167,7 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, c textConfig) *ex
 		scope: mlx.NewScope(), buffers: map[int64]*sync.Pool{},
 	}
 	cache.stats.Mode = cfg.Mode.String()
+	cache.pf = newPrefetcher(cache, cfg.Prefetch)
 	// Every slot fill allocates host-to-GPU buffers. Without a cap the
 	// allocator keeps the freed buffers, and over a long run they pushed macOS
 	// to critical memory pressure. Cap the pool (OLLAMA_INKLING_MLX_CACHE_MB).
@@ -249,6 +267,10 @@ func (c *expertCache) attach(m *targetModel) error {
 		all += slots[l]
 	}
 	c.stats.Slots, c.stats.Experts, c.stats.SlotBytes = all, n*c.experts, total
+	c.model = m
+	if err := c.pf.attach(m); err != nil {
+		return err
+	}
 	var full int64
 	for _, b := range perExpert {
 		full += b * int64(c.experts)
@@ -257,7 +279,8 @@ func (c *expertCache) attach(m *targetModel) error {
 	slog.Info("Inkling2 SSD expert cache", "mode", c.cfg.Mode.String(), "slots", slots,
 		"resident_mb", float64(total)/1e6, "all_experts_mb", float64(full)/1e6,
 		"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "route_log", c.cfg.RouteLog,
-		"threshold", c.cfg.Threshold.String(), "route_trace", c.cfg.RouteTrace)
+		"threshold", c.cfg.Threshold.String(), "route_trace", c.cfg.RouteTrace,
+		"prefetch", c.pf.cfg.String(), "prefetch_mb", float64(c.pf.cfg.PoolBytes)/1e6, "prefetch_cooc", c.pf.cfg.CoocPath)
 	return nil
 }
 
@@ -266,6 +289,7 @@ func (c *expertCache) attach(m *targetModel) error {
 // reads finished and starts reading new ones.
 func (c *expertCache) beginForward(tokensPerSeq int) {
 	c.forwards++
+	c.pf.beginForward()
 	c.drain(false)
 	if c.cfg.Mode == expertModeFast {
 		c.applyInstalls()
@@ -284,6 +308,7 @@ func (c *expertCache) endForward(hidden *mlx.Array, tokens int) *mlx.Array {
 	c.stats.Tokens += uint64(tokens)
 	c.stats.Forwards++
 	c.statsMu.Unlock()
+	c.pf.endForward(tokens)
 	if c.log != nil {
 		c.log.tokens += tokens
 		c.log.forwards++
@@ -385,7 +410,14 @@ func (c *expertCache) Stats() ExpertCacheStats {
 	s := c.stats
 	c.statsMu.Unlock()
 	s.BytesRead, s.Reads = c.store.bytesRead.Load(), c.store.reads.Load()
+	s.Prefetch, s.PrefetchStats = c.pf.cfg.String(), c.pf.pool.snapshot()
 	return s
+}
+
+func (c *expertCache) addReadWait(d time.Duration) {
+	c.statsMu.Lock()
+	c.stats.ReadWait += d
+	c.statsMu.Unlock()
 }
 
 func (c *expertCache) countRoutes(routes, misses int) {
@@ -570,6 +602,7 @@ func (c *expertCache) Close() {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	c.pf.close()
 	if c.trace != nil {
 		if err := c.trace.close(); err != nil {
 			slog.Warn("Inkling2 route trace", "path", c.trace.path, "error", err)
@@ -607,6 +640,8 @@ func (c *expertCache) waitReads() {
 func (c *expertCache) setPolicy(mode expertMode, fast fastPolicy, threshold thresholdPolicy) error {
 	c.drain(true)
 	c.waitReads()
+	c.cfg.Mode = mode
+	c.pf.reset()
 	for _, s := range c.layers {
 		order, pinned := slotOrder(c.cfg.Plan.layer(s.layer), c.experts, s.slots)
 		if err := s.reset(order, pinned); err != nil {

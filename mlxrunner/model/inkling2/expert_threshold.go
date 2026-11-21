@@ -157,7 +157,9 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 		c.addDelta(s, pass, false, indices, weights, nil)
 	}
 	idArray, weightArray := indices.AsType(mlx.DTypeInt32), weights.AsType(mlx.DTypeFloat32)
-	mlx.Eval(idArray, weightArray)
+	// The prefetch look-ahead scores ride on the routing sync.
+	scores := c.pf.routerScores(c.visit)
+	evalWith([]*mlx.Array{idArray, weightArray}, scores)
 	ids, w := idArray.Ints(), weightArray.Floats()
 	rows, k := flat.Dim(0), e.topK
 
@@ -205,6 +207,7 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 	}
 	slices.Sort(need)
 	need = slices.Compact(need)
+	c.pf.observe(s, ids, w, rows, need, scores)
 	if dropped == 0 {
 		if s.fits(need) {
 			s.load(need)

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ollama/ollama/fs/safetensors"
 	"github.com/ollama/ollama/mlx"
@@ -88,18 +89,45 @@ type expertStore struct {
 	files   []*expertFile
 	names   []string
 
-	jobs      chan expertReadJob
-	workers   sync.WaitGroup
-	closeOnce sync.Once
+	// Readers take on-demand reads (high) before prefetch reads (low), and
+	// run at most lowMax prefetch reads at once, so an on-demand read always
+	// finds a reader soon.
+	qmu        sync.Mutex
+	qcond      *sync.Cond
+	high       []expertReadJob
+	low        []*expertLowJob
+	lowRunning int
+	lowMax     int
+	closed     bool
+	workers    sync.WaitGroup
+	closeOnce  sync.Once
 
 	bytesRead atomic.Int64
 	reads     atomic.Int64
+
+	// readDelay (tests) is added to every read, to model a slow disk.
+	readDelay time.Duration
+	// active (tests) counts reads of each (layer, expert) in progress;
+	// duplicates counts reads that started while another read of the same
+	// expert was running.
+	trackActive bool
+	activeMu    sync.Mutex
+	active      map[[2]int]int
+	duplicates  int
 }
 
 type expertReadJob struct {
 	layer, expert int
 	dst           [expertParts][]byte
 	done          func(error)
+}
+
+// expertLowJob is a prefetch read. start runs on the reader right before
+// the read and returns false when the job was cancelled or taken over
+// meanwhile; then the read is skipped and done is not called.
+type expertLowJob struct {
+	expertReadJob
+	start func() bool
 }
 
 func expertBankName(layer int, bank string) string {
@@ -200,23 +228,76 @@ func openExpertStore(c textConfig, blobs map[string]string, readers int) (*exper
 		}
 		s.layers[i] = expertLayerSource{gateUp: gateUp, down: down}
 	}
-	s.jobs = make(chan expertReadJob, 1024)
-	for range max(1, readers) {
+	s.startReaders(readers)
+	return s, nil
+}
+
+func (s *expertStore) startReaders(readers int) {
+	readers = max(1, readers)
+	s.qcond = sync.NewCond(&s.qmu)
+	s.lowMax = max(1, readers-1)
+	for range readers {
 		s.workers.Add(1)
 		go s.worker()
 	}
-	return s, nil
 }
 
 func (s *expertStore) worker() {
 	defer s.workers.Done()
-	for job := range s.jobs {
-		job.done(s.read(job.layer, job.expert, job.dst))
+	for {
+		s.qmu.Lock()
+		for !s.closed && len(s.high) == 0 && (len(s.low) == 0 || s.lowRunning >= s.lowMax) {
+			s.qcond.Wait()
+		}
+		if len(s.high) != 0 {
+			job := s.high[0]
+			s.high[0] = expertReadJob{}
+			s.high = s.high[1:]
+			s.qmu.Unlock()
+			job.done(s.read(job.layer, job.expert, job.dst))
+			continue
+		}
+		if s.closed {
+			s.qmu.Unlock()
+			return
+		}
+		job := s.low[0]
+		s.low[0] = nil
+		s.low = s.low[1:]
+		s.lowRunning++
+		s.qmu.Unlock()
+		if job.start() {
+			job.done(s.read(job.layer, job.expert, job.dst))
+		}
+		s.qmu.Lock()
+		s.lowRunning--
+		s.qmu.Unlock()
+		s.qcond.Signal()
 	}
 }
 
 // read fills the six parts of one expert.
 func (s *expertStore) read(layer, expert int, dst [expertParts][]byte) error {
+	if s.trackActive {
+		key := [2]int{layer, expert}
+		s.activeMu.Lock()
+		if s.active == nil {
+			s.active = map[[2]int]int{}
+		}
+		if s.active[key] > 0 {
+			s.duplicates++
+		}
+		s.active[key]++
+		s.activeMu.Unlock()
+		defer func() {
+			s.activeMu.Lock()
+			s.active[key]--
+			s.activeMu.Unlock()
+		}()
+	}
+	if s.readDelay > 0 {
+		time.Sleep(s.readDelay)
+	}
 	var n int64
 	for i, t := range s.layers[layer].tensors() {
 		if err := t.read(expert, dst[i]); err != nil {
@@ -229,9 +310,48 @@ func (s *expertStore) read(layer, expert int, dst [expertParts][]byte) error {
 	return nil
 }
 
-// submit queues a read; done runs on a reader goroutine.
+// submit queues an on-demand read; done runs on a reader goroutine.
 func (s *expertStore) submit(layer, expert int, dst [expertParts][]byte, done func(error)) {
-	s.jobs <- expertReadJob{layer: layer, expert: expert, dst: dst, done: done}
+	s.qmu.Lock()
+	if s.closed {
+		s.qmu.Unlock()
+		done(errStoreClosed)
+		return
+	}
+	s.high = append(s.high, expertReadJob{layer: layer, expert: expert, dst: dst, done: done})
+	s.qmu.Unlock()
+	s.qcond.Signal()
+}
+
+var errStoreClosed = errors.New("Inkling2 expert store is closed")
+
+// submitLow queues a prefetch read behind every on-demand read.
+func (s *expertStore) submitLow(job *expertLowJob) {
+	s.qmu.Lock()
+	if s.closed {
+		s.qmu.Unlock()
+		if job.start() {
+			job.done(errStoreClosed)
+		}
+		return
+	}
+	s.low = append(s.low, job)
+	s.qmu.Unlock()
+	s.qcond.Signal()
+}
+
+// removeLow drops a queued prefetch read; it reports whether the job was
+// still queued (a reader may have taken it meanwhile).
+func (s *expertStore) removeLow(job *expertLowJob) bool {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	for i, j := range s.low {
+		if j == job {
+			s.low = slices.Delete(s.low, i, i+1)
+			return true
+		}
+	}
+	return false
 }
 
 // readAll reads experts in parallel and waits for all of them.
@@ -259,10 +379,22 @@ func (s *expertStore) split(layer int, buf []byte) (parts [expertParts][]byte) {
 	return parts
 }
 
+// Close finishes the queued on-demand reads, drops the queued prefetch
+// reads and closes the files.
 func (s *expertStore) Close() {
 	s.closeOnce.Do(func() {
-		if s.jobs != nil {
-			close(s.jobs)
+		if s.qcond != nil {
+			s.qmu.Lock()
+			s.closed = true
+			low := s.low
+			s.low = nil
+			s.qmu.Unlock()
+			s.qcond.Broadcast()
+			for _, job := range low {
+				if job.start() {
+					job.done(errStoreClosed)
+				}
+			}
 			s.workers.Wait()
 		}
 		for _, f := range s.files {

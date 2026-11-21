@@ -1,4 +1,4 @@
-# Next-visit expert prefetch: design (not built yet, 2026-11-21)
+# Next-visit expert prefetch: design (2026-11-21; built, uncommitted: `expert_prefetch.go`, see INKLING.md)
 
 Goal: hide SSD read latency without changing routing or results (logits must stay bit-identical with prefetch
 off vs on, in exact and threshold modes). Evidence: `runs/NOTES-sweeps.md` (visit v's experts predict 61% of

@@ -245,6 +245,9 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 		}
 		var messages *mlx.Array
 		layer := m.Layers[visit.layer]
+		if m.experts != nil {
+			m.experts.visit = i
+		}
 		if visit.pass > 0 {
 			messages = mixResiduals(previous, layer.MessageQueries, true)
 		}
@@ -315,6 +318,11 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 	ffnInput := subtotal.mix(l.FeedForwardQuery, cfg.NormalizeResidualValues)
 	if messages != nil {
 		ffnInput = l.MessageProjections[3].apply(ffnInput, selectMessage(messages, 3))
+	}
+	if s := l.FeedForward.Slots; s != nil {
+		// The prefetch router look-ahead scores this input with the next
+		// visits' norms and routers.
+		s.cache.pf.ffnInput = ffnInput
 	}
 	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.FeedForwardNorm, cfg.NormEps), pass)
 	ffn = l.FeedForwardOutput.forward(ffn, nil, b, caches[4])

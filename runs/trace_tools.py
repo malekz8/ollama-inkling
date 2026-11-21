@@ -20,12 +20,17 @@ concatenated with their sequence ids kept apart):
   simulate     replay the trace against a resident set and policies
   plan         write a plan.json (slots per layer, pinned and warm experts)
                that maximizes the resident routing mass for a budget
+  cooc         write the co-occurrence warm start for the runner's prefetch
+               (OLLAMA_INKLING_PREFETCH_COOC): per plan visit v and distance
+               d <= --depth, how often expert b followed expert a at visit
+               v+d in the same token
 
 Examples:
   python3 -I runs/trace_tools.py all runs/trace-exact-2500.bin
   python3 -I runs/trace_tools.py simulate runs/trace-exact-2500.bin --budget-mb 2500 \
       --policies exact,drop,weight:0.05,mass:0.1,rank:2 --refill lru,lfu --init ids,mass
   python3 -I runs/trace_tools.py plan runs/trace-calib.bin --budget-mb 2500 --out plan.json
+  python3 -I runs/trace_tools.py cooc runs/trace-calib.bin --depth 1 --out runs/cooc-calib.json
 """
 import argparse
 import bisect
@@ -744,9 +749,49 @@ def make_plan(tr, args):
     print("slots per layer: %s" % slots)
 
 
+def write_cooc(tr, args):
+    """Counts for the runner's co-occurrence prefetch predictor, the same pairs
+    the runner counts online: for each token row, visit v's chosen experts
+    against visit v+d's (records grouped per token in plan order)."""
+    h, k, E = tr.h, tr.k, tr.h["experts"]
+    order = visit_order(tr)
+    index = {vp: i for i, vp in enumerate(order)}
+    depth = args.depth
+    occ = defaultdict(lambda: [0] * E)
+    pairs = defaultdict(Counter)
+    tokens = 0
+    for recs in tokens_of(tr).values():
+        vis = {}
+        for r in recs:
+            v = index.get((r.layer, r.pss))
+            if v is None:
+                raise SystemExit("record of layer %d pass %d is not in the plan" % (r.layer, r.pss))
+            vis[v] = r.ids
+        tokens += 1
+        for v, ids in vis.items():
+            for d in range(1, depth + 1):
+                nxt = vis.get(v + d)
+                if nxt is None:
+                    continue
+                o, c = occ[(v, d)], pairs[(v, d)]
+                for a in ids:
+                    o[a] += 1
+                    for b in nxt:
+                        c[(a, b)] += 1
+    visits = []
+    for (v, d) in sorted(occ):
+        layer, pss = order[v]
+        visits.append({"visit": v, "layer": layer, "pass": pss, "d": d, "occ": occ[(v, d)],
+                       "pairs": [[a, b, n] for (a, b), n in sorted(pairs[(v, d)].items())]})
+    out = {"version": 1, "experts": E, "top_k": k, "depth": depth, "tokens": tokens, "visits": visits}
+    with open(args.out, "w") as f:
+        json.dump(out, f, separators=(",", ":"))
+    print("wrote %s: %d tokens, %d (visit, distance) tables, depth %d" % (args.out, tokens, len(visits), depth))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["summary", "concentration", "locality", "loop", "crosslayer", "skew", "all", "simulate", "plan"])
+    ap.add_argument("command", choices=["summary", "concentration", "locality", "loop", "crosslayer", "skew", "all", "simulate", "plan", "cooc"])
     ap.add_argument("traces", nargs="+")
     ap.add_argument("--mode", choices=sorted(MODES.values()), help="keep only records routed in this mode (a trace may hold several policy runs)")
     ap.add_argument("--budget-mb", help="simulate: comma list of budgets; plan: one budget")
@@ -761,11 +806,14 @@ def main():
     ap.add_argument("--ms-sync", type=float, default=0.6, help="simulate: ms per synchronized visit")
     ap.add_argument("--ms-read", type=float, default=0.53, help="simulate: ms per fetched expert (4 readers)")
     ap.add_argument("--json", help="simulate: append result rows as JSON lines")
-    ap.add_argument("--out", default="plan.json", help="plan: output file")
+    ap.add_argument("--out", help="plan: output file (default plan.json); cooc: output file (default cooc.json)")
+    ap.add_argument("--depth", type=int, default=1, help="cooc: visits ahead counted")
     ap.add_argument("--pin-frac", type=float, default=0.5, help="plan: share of each layer's slots pinned")
     args = ap.parse_args()
     if args.command == "plan" and args.budget_mb:
         args.budget_mb = float(args.budget_mb)
+    if args.out is None:
+        args.out = "cooc.json" if args.command == "cooc" else "plan.json"
     tr = read_traces(args.traces, args.mode)
     if not tr.records:
         raise SystemExit("no records (check --mode)")
@@ -773,6 +821,8 @@ def main():
         for fn in (summary, concentration, locality, loop, crosslayer, skew):
             fn(tr, args)
             print()
+    elif args.command == "cooc":
+        write_cooc(tr, args)
     elif args.command == "plan":
         if not args.budget_mb:
             raise SystemExit("plan needs --budget-mb")

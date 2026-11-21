@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/ollama/ollama/mlx"
 )
@@ -277,6 +278,7 @@ func (s *expertSlots) forward(e routedExperts, flat, logits *mlx.Array, pass, to
 	default:
 		out = s.exactForward(e, flat, selection, logits, pass, grouped)
 	}
+	c.pf.flush()
 	s.setMarker(out)
 	return out
 }
@@ -317,7 +319,16 @@ func (s *expertSlots) exactForward(e routedExperts, flat, selection, logits *mlx
 	if c.wantDelta() {
 		c.addDelta(s, pass, false, indices, weights, nil)
 	}
-	ids := indices.AsType(mlx.DTypeInt32).Ints()
+	// The prefetch look-ahead scores and the weights it needs ride on the
+	// routing sync.
+	idArray := indices.AsType(mlx.DTypeInt32)
+	scores := c.pf.routerScores(c.visit)
+	var weightArray *mlx.Array
+	if c.pf.active() {
+		weightArray = weights.AsType(mlx.DTypeFloat32)
+	}
+	evalWith([]*mlx.Array{idArray}, append(scores, weightArray))
+	ids := idArray.Ints()
 	rows := flat.Dim(0)
 	need := slices.Compact(sortedCopy(ids))
 	misses := 0
@@ -336,6 +347,9 @@ func (s *expertSlots) exactForward(e routedExperts, flat, selection, logits *mlx
 			resident[p], keep[p] = s.expertSlot[id] >= 0, true
 		}
 		c.trace.add(s.layer, pass, false, ids, w, resident, keep)
+	}
+	if weightArray != nil {
+		c.pf.observe(s, ids, weightArray.Floats(), rows, need, scores)
 	}
 	if s.fits(need) {
 		s.load(need)
@@ -380,6 +394,7 @@ func (s *expertSlots) load(need []int32) {
 		}
 	}()
 	if len(missing) == 0 {
+		c.pf.flush()
 		return
 	}
 	var victims []int
@@ -400,14 +415,10 @@ func (s *expertSlots) load(need []int32) {
 	if len(victims) < len(missing) {
 		panic(fmt.Sprintf("Inkling2 expert cache layer %d: %d missing experts for %d free slots", s.layer, len(missing), len(victims)))
 	}
-	size := c.store.layers[s.layer].bytes()
-	bufs := make([][]byte, len(missing))
-	dsts := make([][expertParts][]byte, len(missing))
-	for i := range missing {
-		bufs[i] = c.buffer(size)
-		dsts[i] = c.store.split(s.layer, bufs[i])
-	}
-	if err := c.store.readAll(s.layer, missing, dsts); err != nil {
+	start := time.Now()
+	fetched, err := c.fetchExperts(s.layer, missing)
+	c.addReadWait(time.Since(start))
+	if err != nil {
 		panic(fmt.Sprintf("Inkling2 expert cache: %v", err))
 	}
 	// Nothing queued may still read the bank, or the writes would copy it.
@@ -417,8 +428,8 @@ func (s *expertSlots) load(need []int32) {
 	}
 	mlx.DefaultStream().Synchronize()
 	for i, e := range missing {
-		s.install(victims[i], e, dsts[i])
-		c.release(bufs[i])
+		s.install(victims[i], e, fetched[i].parts)
+		c.releaseFetched(fetched[i])
 	}
 	s.syncMaps()
 	c.countLoads(len(missing))

@@ -199,6 +199,40 @@ func TestTeacherForcedKLD(t *testing.T) {
 			if len(order) != 1 || results["threshold:mass:0.3"].KLDMean != mass.KLDMean {
 				t.Fatalf("rerun %v: %+v vs %+v", order, results["threshold:mass:0.3"], mass)
 			}
+			// Each policy once per prefetch setting: identical KLD and fetches.
+			var settings []PrefetchSetting
+			for _, spec := range []string{"off", "router:3", "both:3:2"} {
+				p, err := ParsePrefetchSetting(spec, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				settings = append(settings, p)
+			}
+			var runs []PolicyResult
+			opts.Policies, opts.Prefetch = []ExpertPolicy{policies[0], policies[4]}, settings
+			if err := tf.Run(opts, func(r PolicyResult) error {
+				runs = append(runs, r)
+				line, _ := json.Marshal(r)
+				t.Logf("%s", line)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(runs) != 6 {
+				t.Fatalf("%d prefetch runs, want 6", len(runs))
+			}
+			for i, r := range runs {
+				first := runs[i/3*3]
+				if r.Prefetch != settings[i%3].String() || r.KLDMean != first.KLDMean || r.KLDMax != first.KLDMax || r.Fetched != first.Fetched || r.Dropped != first.Dropped {
+					t.Fatalf("run %d (%s %s) differs from prefetch off: %+v vs %+v", i, r.Policy, r.Prefetch, r, first)
+				}
+				if (i%3 == 0) != (r.PrefetchReads == 0) || (i%3 != 0 && (r.RecallPrefetch <= 0 || r.StagedHits+r.InflightHits+r.Takeovers <= 0)) {
+					t.Fatalf("run %d prefetch counters: %+v", i, r)
+				}
+				if r.Policy == "exact" && r.KLDMax != 0 {
+					t.Fatalf("exact with prefetch %s is not exact: %+v", r.Prefetch, r)
+				}
+			}
 			tf.Close()
 			if info, err := os.Stat(trace); err != nil || info.Size() == 0 {
 				t.Fatalf("route trace: %v %v", info, err)

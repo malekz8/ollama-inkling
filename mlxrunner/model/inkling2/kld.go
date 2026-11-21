@@ -233,6 +233,9 @@ type TeacherForcedOptions struct {
 	// the tokens and settings, else the exact policy runs first and writes it.
 	RefPath  string
 	Policies []ExpertPolicy
+	// Prefetch runs every policy once per setting (empty: the loaded
+	// setting). The reference runs without prefetch.
+	Prefetch []PrefetchSetting
 	// Progress, if set, receives a line per finished window.
 	Progress io.Writer
 }
@@ -269,6 +272,36 @@ type PolicyResult struct {
 	MsPerToken    float64 `json:"ms_per_token"`
 	WallSeconds   float64 `json:"wall_s"`
 	MLXPeakMB     float64 `json:"mlx_peak_mb"`
+
+	// Prefetch (expert_prefetch.go): the setting, then per scored token the
+	// time waited for missing experts, prefetch reads and MB, misses served
+	// by them (finished, still running, taken over while queued), prefetch
+	// reads that left the pool unused, experts predicted per predicting
+	// visit, and the recall of the read misses per predictor (count, mass).
+	Prefetch           string  `json:"prefetch"`
+	ReadWaitMs         float64 `json:"read_wait_ms_per_token"`
+	PrefetchReads      float64 `json:"prefetch_reads_per_token"`
+	PrefetchMB         float64 `json:"prefetch_mb_per_token"`
+	StagedHits         float64 `json:"staged_hits_per_token"`
+	InflightHits       float64 `json:"inflight_hits_per_token"`
+	Takeovers          float64 `json:"takeovers_per_token"`
+	WastedReads        float64 `json:"wasted_reads_per_token"`
+	PoolFull           float64 `json:"pool_full_per_token"`
+	PredictedPerVisit  float64 `json:"predicted_per_visit"`
+	RecallRouter       float64 `json:"recall_router"`
+	RecallRouterMass   float64 `json:"recall_router_mass"`
+	RecallCooc         float64 `json:"recall_cooc"`
+	RecallCoocMass     float64 `json:"recall_cooc_mass"`
+	RecallPrefetch     float64 `json:"recall_prefetch"`
+	RecallPrefetchMass float64 `json:"recall_prefetch_mass"`
+}
+
+// nanNull keeps NaN (no data) out of JSON.
+func nanNull(v float64) float64 {
+	if math.IsNaN(v) {
+		return -1
+	}
+	return v
 }
 
 // refRecord is one scored position of the exact model.
@@ -345,7 +378,14 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 	}
 
 	if !refMatches(o.RefPath, header) {
+		loaded := PrefetchSetting{cfg: t.m.experts.pf.cfg}
+		if err := t.m.SetExpertPrefetch(PrefetchSetting{cfg: prefetchConfig{Predictor: prefetchOff}}); err != nil {
+			return err
+		}
 		res, err := t.runReference(o, header)
+		if err == nil {
+			err = t.m.SetExpertPrefetch(loaded)
+		}
 		if err != nil {
 			return err
 		}
@@ -353,13 +393,22 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 			return err
 		}
 	}
+	settings := o.Prefetch
+	if len(settings) == 0 {
+		settings = []PrefetchSetting{{cfg: t.m.experts.pf.cfg}}
+	}
 	for _, p := range o.Policies {
-		res, err := t.runPolicy(o, header, p)
-		if err != nil {
-			return fmt.Errorf("policy %s: %w", p, err)
-		}
-		if err := emit(res); err != nil {
-			return err
+		for _, pf := range settings {
+			if err := t.m.SetExpertPrefetch(pf); err != nil {
+				return err
+			}
+			res, err := t.runPolicy(o, header, p)
+			if err != nil {
+				return fmt.Errorf("policy %s prefetch %s: %w", p, pf, err)
+			}
+			if err := emit(res); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -456,11 +505,13 @@ func subStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.TokenVisits -= b.TokenVisits
 	a.Dropped -= b.Dropped
 	a.DroppedMass -= b.DroppedMass
+	a.ReadWait -= b.ReadWait
+	a.PrefetchStats = a.PrefetchStats.add(b.PrefetchStats, -1)
 	return a
 }
 
 func addStats(a, b ExpertCacheStats) ExpertCacheStats {
-	a.Mode, a.Slots, a.Experts, a.SlotBytes = b.Mode, b.Slots, b.Experts, b.SlotBytes
+	a.Mode, a.Slots, a.Experts, a.SlotBytes, a.Prefetch = b.Mode, b.Slots, b.Experts, b.SlotBytes, b.Prefetch
 	a.Tokens += b.Tokens
 	a.Forwards += b.Forwards
 	a.Routes += b.Routes
@@ -475,6 +526,8 @@ func addStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.TokenVisits += b.TokenVisits
 	a.Dropped += b.Dropped
 	a.DroppedMass += b.DroppedMass
+	a.ReadWait += b.ReadWait
+	a.PrefetchStats = a.PrefetchStats.add(b.PrefetchStats, 1)
 	return a
 }
 
@@ -494,6 +547,23 @@ func (t *TeacherForced) newResult(p string, h refHeader, elapsed time.Duration, 
 	if s.TokenVisits > 0 {
 		r.DroppedPerVis = s.DroppedMass / float64(s.TokenVisits)
 	}
+	ps := s.PrefetchStats
+	r.Prefetch = s.Prefetch
+	r.ReadWaitMs = s.PerToken(float64(s.ReadWait.Microseconds()) / 1e3)
+	r.PrefetchReads, r.PrefetchMB = s.PerToken(float64(ps.Reads)), s.PerToken(float64(ps.Bytes)/1e6)
+	r.StagedHits, r.InflightHits, r.Takeovers = s.PerToken(float64(ps.StagedHits)), s.PerToken(float64(ps.InflightHit)), s.PerToken(float64(ps.Takeovers))
+	r.WastedReads, r.PoolFull = s.PerToken(float64(ps.Wasted)), s.PerToken(float64(ps.PoolFull))
+	if ps.Visits > 0 {
+		r.PredictedPerVisit = float64(ps.Predicted) / float64(ps.Visits)
+	}
+	var recall [recallKinds][2]float64
+	for kind := range recallKinds {
+		c, m := ps.recall(kind)
+		recall[kind] = [2]float64{nanNull(c), nanNull(m)}
+	}
+	r.RecallRouter, r.RecallRouterMass = recall[recallRouter][0], recall[recallRouter][1]
+	r.RecallCooc, r.RecallCoocMass = recall[recallCooc][0], recall[recallCooc][1]
+	r.RecallPrefetch, r.RecallPrefetchMass = recall[recallQueued][0], recall[recallQueued][1]
 	return r
 }
 
