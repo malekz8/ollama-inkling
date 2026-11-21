@@ -69,6 +69,8 @@ func (m *targetModel) setDenseOutput(output *mlx.Array) {
 type weightReader struct {
 	tensors map[string]*mlx.Array
 	err     error
+	// skipExperts leaves oQ expert banks to the SSD expert cache.
+	skipExperts bool
 }
 
 func (r *weightReader) tensor(name string, shape ...int) *mlx.Array {

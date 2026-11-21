@@ -54,3 +54,55 @@ All steps are invertible (concat / reshape / transpose / cast), then oQ quantize
   (BF16, g64); no per-tensor metadata, bits come from shapes. Examples: experts w13 [128,2304,144] = 2-bit,
   w2 [128,2304,72] = 2-bit (layer 3); attn.in_proj [8600,576] = 8-bit; embed / lm_head [201024,576] = 8-bit.
 - `mtp.safetensors` was NOT imported (0 draft tensors). Vision tensors were (422), loader must skip them.
+
+## SSD expert cache (Step 3, 2026-11-21, uncommitted)
+oQ checkpoints only; the publisher NVFP4 path is unchanged (cache never on). Code:
+`mlxrunner/model/inkling2/expert_{config,store,cache,slots}.go`, `expert_nocache_{darwin,other}.go`,
+helpers in `mlx/host_update.go` (FromBytes, Depends, Available, Bytes, DataPointer).
+- **On/off:** enabled when `OLLAMA_INKLING_EXPERT_BUDGET_MB` (total MB of resident experts, all layers) is set,
+  or when the plan has `budget_mb`. Off otherwise: all experts load into RAM as before.
+- **Load:** the expert banks (`model.layers.N.mlp.experts.{w13,w2}.weight` + `.scale` / `.bias`) are added to
+  `SkippedTensorNames()`. The cache opens their blobs itself (offsets from the safetensors header), reads with
+  `ReadAt` (pread) on files opened once with `F_NOCACHE` (macOS), through a reader pool
+  (`OLLAMA_INKLING_EXPERT_READERS`, default 4). Per layer one slot bank per tensor ([S_l, rows, ...]) plus an
+  expert->slot map, both on the GPU and in Go; a core layer's bank serves its 3 passes. All slots are filled at
+  load (pinned, then warm, then ids in order). Final slot counts and MB are logged at INFO.
+- **Mode:** `OLLAMA_INKLING_EXPERT_MODE=exact|fast`, else Modelfile `PARAMETER expert_mode exact|fast`
+  (new `api.Options.ExpertMode`, read from the model's params layer at load; per-request values do nothing),
+  else `fast`.
+  - `exact`: model routing; per layer visit the chosen ids are read on the CPU, missing experts are read and
+    written into LRU unpinned slots, then the gather runs on slot ids. Visits needing more experts than the
+    unpinned slots (prefill) run in segments; each route is computed by the same kernel as in the full model
+    (sorted gathers are padded so MLX keeps its sorted kernel) and summed in the original order. Logits are bit
+    identical to the cache-off model (tests). Fully resident layers never sync.
+  - `fast`: forwards with <= `OLLAMA_INKLING_EXPERT_FAST_TOKENS` (default 8) tokens per sequence route top-k among
+    resident experts (selection + 0/-inf mask, weights renormalised by the model's formula); the true top-k is
+    computed alongside and per-expert route / miss counts and mass go to GPU arrays tied to the output with
+    `mlx.depends` (no sync). Between tokens the finished counters are read; an EMA of routing mass (decay 0.9)
+    picks experts to promote (must beat the weakest unpinned resident by 25%), at most
+    `OLLAMA_INKLING_EXPERT_PROMOTE` (default 4) reads started per token. Finished reads are installed in batches
+    (4 reads, or one 8 forwards old) after one stream sync. Longer forwards (prefill) route exactly.
+- **In-place slot writes (spike, M5, `expert_spike_test.go`, INKLING_SPIKE=1 for a 360 MB bank):** SliceUpdate
+  + Set on a bank nothing else holds updates in place: 0.25-0.5 ms per 2.81 MB expert (host bytes -> slot,
+  incl. eval). With a second handle, an unevaluated graph or an in-flight GPU read on the bank, MLX copies the
+  whole bank: 6-10 ms and +362 MB peak per write (16-slot chunks: ~1 ms, +48 MB). Writing right after the
+  bank's last reader completes still copies sometimes (up to ~40% of writes), because the finished command buffer
+  releases the bank slightly later; after `Stream.Synchronize()` 0 of 256 writes copied. So: one bank per
+  tensor (no chunks), and every slot write waits for the bank's last reader and syncs the stream first
+  (tests count buffer moves via DataPointer: 0).
+- **SSD reads (`expert_read_bench_test.go`, 299 MB file written and read with F_NOCACHE, 2.82 MB expert in 6
+  ranges):** 1 reader 1.17 ms median per expert (~2.4 GB/s); 4 readers 0.53 ms per expert (~5.3 GB/s);
+  8 readers 0.40-0.45 ms (~6.3-7.0 GB/s).
+- **Budget:** slots per layer proportional to plan `slots` (weights), else to visits per token (core layers 3x);
+  each layer gets top-k..128 slots; the budget must cover top-k slots per layer.
+- **plan.json** (`~/.ollama/inkling/plan.json` or `OLLAMA_INKLING_EXPERT_PLAN`):
+  `{"version":1, "experts":128, "budget_mb":6000, "layers":[{"layer":0, "slots":40, "pinned":[3,17], "warm":[5]}]}`.
+  `experts` and `budget_mb` optional; `slots` are relative weights; `pinned` experts are loaded at load and never
+  evicted (at most slots-1 in a partly resident layer); `warm` fill the remaining slots at load.
+- **Route log:** `OLLAMA_INKLING_ROUTE_LOG=<path>` appends one JSON line every
+  `OLLAMA_INKLING_ROUTE_LOG_EVERY` tokens (default 64): `{"time","mode","tokens","forwards","visits":[{"layer",
+  "pass","count":[128],"mass":[128]}]}` (true routing: the model's choice, also in fast mode). The runner process
+  is killed at unload, so the last partial interval is lost (a flush runs in `expertCache.Close`, which nothing
+  in the runner calls yet).
+- **Stats:** `targetModel.ExpertCacheStats()` (hit rate, routes, misses, miss mass, loads, MB read, slot bytes,
+  syncs); logged at DEBUG every 64 forwards.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
@@ -24,6 +25,9 @@ type targetModel struct {
 	Vision    *visionEncoder
 	draftTaps []int
 	skipped   []string
+	// experts is the SSD expert cache of an oQ checkpoint, nil when every
+	// expert loads into RAM.
+	experts *expertCache
 
 	Embed         nn.EmbeddingLayer
 	EmbedNorm     *mlx.Array
@@ -94,6 +98,11 @@ func newModel(root *model.Root) (model.Model, error) {
 	m := &targetModel{config: cfg.Text, plan: plan, tok: tok}
 	oq, skipped := oqManifestLayout(root.Manifest.TensorLayers())
 	m.skipped = skipped
+	if oq {
+		if err := m.openExpertCache(root.Manifest); err != nil {
+			return nil, err
+		}
+	}
 	// The oQ layout is loaded as text only, without the vision encoder.
 	if cfg.Vision != nil && !oq {
 		if err := cfg.Vision.validate(); err != nil {
@@ -132,8 +141,51 @@ func newModel(root *model.Root) (model.Model, error) {
 	return m, nil
 }
 
-// SkippedTensorNames leaves the unused vision tower of an oQ checkpoint unloaded.
+// SkippedTensorNames leaves the unused vision tower of an oQ checkpoint
+// unloaded, and its expert banks when the SSD expert cache reads them.
 func (m *targetModel) SkippedTensorNames() []string { return m.skipped }
+
+// openExpertCache enables the SSD expert cache for an oQ manifest when a
+// budget is configured.
+func (m *targetModel) openExpertCache(mf *manifest.Manifest) error {
+	params, err := readModelParams(mf)
+	if err != nil {
+		return err
+	}
+	cfg, enabled, err := loadExpertCacheConfig(params)
+	if err != nil || !enabled {
+		return err
+	}
+	blobs := map[string]string{}
+	for _, layer := range mf.TensorLayers() {
+		path, err := manifest.BlobsPath(layer.Digest)
+		if err != nil {
+			return err
+		}
+		blobs[layer.Name] = path
+	}
+	return m.enableExpertCache(cfg, blobs)
+}
+
+// enableExpertCache opens the expert banks named in blobs (tensor name to
+// safetensors file) for the cache; LoadWeights then fills the slot banks.
+func (m *targetModel) enableExpertCache(cfg expertCacheConfig, blobs map[string]string) error {
+	store, err := openExpertStore(m.config, blobs, cfg.Readers)
+	if err != nil {
+		return err
+	}
+	m.experts = newExpertCache(cfg, store, m.config)
+	m.skipped = append(m.skipped, store.names...)
+	return nil
+}
+
+// ExpertCacheStats reports the SSD expert cache counters, if the cache is on.
+func (m *targetModel) ExpertCacheStats() (ExpertCacheStats, bool) {
+	if m.experts == nil {
+		return ExpertCacheStats{}, false
+	}
+	return m.experts.Stats(), true
+}
 
 func (m *targetModel) MaxContextLength() int           { return m.config.Context }
 func (m *targetModel) Tokenizer() *tokenizer.Tokenizer { return m.tok }
@@ -163,6 +215,9 @@ func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
 }
 
 func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
+	if m.experts != nil {
+		m.experts.beginForward(b.InputIDs.Dim(1))
+	}
 	embeddings := m.embedTokens(b.InputIDs)
 	state := residualStream{partial: m.imageEmbeddings(b, embeddings)}
 	var prelude residualStream
@@ -190,9 +245,12 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 		if visit.pass > 0 {
 			messages = mixResiduals(previous, layer.MessageQueries, true)
 		}
-		state = layer.forward(state, messages, b, layerCaches, visit.layer%m.config.ResidualBlockSize == 0, m.config)
+		state = layer.forward(state, messages, b, layerCaches, visit.layer%m.config.ResidualBlockSize == 0, visit.pass, m.config)
 	}
 	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), m.OutputNorm, m.config.NormEps)
+	if m.experts != nil {
+		hidden = m.experts.endForward(hidden, b.InputIDs.Dim(0)*b.InputIDs.Dim(1))
+	}
 	if len(features) != 0 {
 		features = append(features, hidden)
 		return hidden, mlx.Concatenate(features, -1)
@@ -230,7 +288,7 @@ func modelRMS(x, weight *mlx.Array, epsilon float32) *mlx.Array {
 	return mlx.RMSNormFn(x.AsType(mlx.DTypeFloat32), weight.AsType(mlx.DTypeFloat32), epsilon).AsType(mlx.DTypeBFloat16)
 }
 
-func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batch.Batch, caches [numVisitCaches]cache.Layer, boundary bool, cfg textConfig) residualStream {
+func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batch.Batch, caches [numVisitCaches]cache.Layer, boundary bool, pass int, cfg textConfig) residualStream {
 	inputs := [3]*mlx.Array{state.partial, state.partial, state.partial}
 	if len(state.blocks) != 0 && l.AttentionQuery != nil {
 		mixed := state.mix(l.AttentionQuery, cfg.NormalizeResidualValues)
@@ -255,7 +313,7 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 	if messages != nil {
 		ffnInput = l.MessageProjections[3].apply(ffnInput, selectMessage(messages, 3))
 	}
-	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.FeedForwardNorm, cfg.NormEps))
+	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.FeedForwardNorm, cfg.NormEps), pass)
 	ffn = l.FeedForwardOutput.forward(ffn, nil, b, caches[4])
 	subtotal.partial = mlx.Add(subtotal.partial.AsType(mlx.DTypeFloat32), ffn.AsType(mlx.DTypeFloat32)).AsType(state.partial.DType())
 	return subtotal

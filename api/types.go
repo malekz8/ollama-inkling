@@ -709,6 +709,12 @@ type Options struct {
 	PresencePenalty  float32  `json:"presence_penalty,omitempty"`
 	FrequencyPenalty float32  `json:"frequency_penalty,omitempty"`
 	Stop             []string `json:"stop,omitempty"`
+
+	// ExpertMode selects how the Inkling-2 MLX model routes tokens when its
+	// SSD expert cache holds only part of the experts: "fast" (default) or
+	// "exact". It is read from the model's Modelfile parameters when the model
+	// loads; a per-request value has no effect.
+	ExpertMode string `json:"expert_mode,omitempty"`
 }
 
 // Runner options which must be set when the model is loaded into memory

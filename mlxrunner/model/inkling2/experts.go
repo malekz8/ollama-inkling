@@ -95,10 +95,20 @@ func mxfp8ExpertInput(x *mlx.Array) *mlx.Array {
 }
 
 func routeExperts(logits, bias *mlx.Array, topK int, scale float32) (indices, weights *mlx.Array) {
+	return routeFromSelection(routerSelection(logits, bias), logits, topK, scale)
+}
+
+// routerSelection is the score the top-k selection ranks; the routing weights
+// come from the logits of the chosen experts.
+func routerSelection(logits, bias *mlx.Array) *mlx.Array {
 	selection := logits.Sigmoid()
 	if bias != nil {
 		selection = selection.Add(bias)
 	}
+	return selection
+}
+
+func routeFromSelection(selection, logits *mlx.Array, topK int, scale float32) (indices, weights *mlx.Array) {
 	indices = mlx.Argpartition(mlx.Neg(selection), topK-1, -1).Slice(mlx.Slice(), mlx.Slice(0, topK))
 	chosen := logits.TakeAlongAxis(indices, -1)
 	logWeights := mlx.Neg(mlx.Softplus(mlx.Neg(chosen)))
@@ -114,9 +124,15 @@ type routedExperts struct {
 	routeScale float32
 	gateCap    float32
 	upCap      float32
+
+	// Slots is set when the banks above hold only some experts of an oQ
+	// checkpoint (the SSD expert cache); the gathers then run on slot ids.
+	Slots *expertSlots
 }
 
-func (e routedExperts) forward(x *mlx.Array) *mlx.Array {
+// forward routes x through the experts. pass is the loop pass of the layer
+// visit (0 outside the looped core).
+func (e routedExperts) forward(x *mlx.Array, pass int) *mlx.Array {
 	batch, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
 	flat := x.Reshape(batch*tokens, width)
 	router := nn.Linear{Weight: e.Router.AsType(mlx.DTypeFloat32)}
@@ -125,15 +141,24 @@ func (e routedExperts) forward(x *mlx.Array) *mlx.Array {
 		routerInput = routerInput.Reshape(batch, tokens, width)
 	}
 	logits := projectTarget(&router, routerInput).Reshape(batch*tokens, e.Router.Dim(0))
+	grouped := e.grouped(batch, tokens)
+	if e.Slots != nil {
+		return e.Slots.forward(e, flat, logits, pass, tokens, grouped).Reshape(batch, tokens, width)
+	}
 	indices, weights := routeExperts(logits, e.Bias, e.topK, e.routeScale)
-	// The Metal grouped gather reuses each expert when there are at least
-	// four routes per expert on average. Keep short target verification rows
-	// on the width-stable path even if multiple requests share a batch.
-	// Affine banks use the same sorted gather as NVFP4 banks.
-	sortable := (e.GateUp.Maxima != nil && e.Down.Maxima != nil) || (e.GateUp.affine() && e.Down.affine())
-	grouped := sortable &&
-		tokens >= 64 && batch*tokens*e.topK/e.Router.Dim(0) >= 4 && mlx.MetalIsAvailable()
 	return e.combine(flat, indices, weights, grouped).Reshape(batch, tokens, width)
+}
+
+// grouped reports whether the expert gathers use the sorted (grouped) path.
+// The Metal grouped gather reuses each expert when there are at least four
+// routes per expert on average. Keep short target verification rows on the
+// width-stable path even if multiple requests share a batch. Affine banks use
+// the same sorted gather as NVFP4 banks. The decision counts all experts of
+// the layer, also when a slot bank holds fewer, so it matches the full model.
+func (e routedExperts) grouped(batch, tokens int) bool {
+	sortable := (e.GateUp.Maxima != nil && e.Down.Maxima != nil) || (e.GateUp.affine() && e.Down.affine())
+	return sortable &&
+		tokens >= 64 && batch*tokens*e.topK/e.Router.Dim(0) >= 4 && mlx.MetalIsAvailable()
 }
 
 // combine evaluates the selected experts and restores their routing order

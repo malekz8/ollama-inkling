@@ -47,7 +47,9 @@ func oqManifestLayout(layers []manifest.Layer) (oq bool, skipped []string) {
 }
 
 func (m *targetModel) loadOQWeights(tensors map[string]*mlx.Array) error {
-	r := weightReader{tensors: tensors}
+	// With the SSD expert cache the expert banks stay in the blob files and
+	// the cache fills slot banks instead.
+	r := weightReader{tensors: tensors, skipExperts: m.experts != nil}
 	c := m.config
 	embedding := r.oqMatrix(oqPrefix+"embed", c.HiddenSize, c.VocabSize)
 	head := r.oqMatrix("lm_head", c.HiddenSize, c.VocabSize)
@@ -79,7 +81,10 @@ func (m *targetModel) loadOQWeights(tensors map[string]*mlx.Array) error {
 			m.Layers[visit.layer] = r.oqLayer(c, visit.layer, visit.local)
 		}
 	}
-	return r.err
+	if r.err != nil || m.experts == nil {
+		return r.err
+	}
+	return m.experts.attach(m)
 }
 
 // oqMatrix is one stored projection, optionally with leading expert
@@ -198,6 +203,9 @@ func (r *weightReader) oqConv(name string, channels, taps int) shortConv {
 }
 
 func (r *weightReader) oqExperts(base string, experts, rows, cols int) expertBank {
+	if r.skipExperts {
+		return expertBank{}
+	}
 	m := r.oqMatrix(base, cols, experts, rows)
 	if m.bits == 0 {
 		return expertBank{Weight: m.weight}
