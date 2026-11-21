@@ -63,11 +63,11 @@ func parsePrefetchPredictor(s string) (prefetchPredictor, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "off", "0", "none", "false":
 		return prefetchOff, nil
-	case "router":
+	case "", "router", "on", "1", "true":
 		return prefetchRouter, nil
 	case "cooc":
 		return prefetchCooc, nil
-	case "", "both", "on", "1", "true":
+	case "both":
 		return prefetchBoth, nil
 	}
 	return prefetchOff, fmt.Errorf("%s=%q: want off, router, cooc or both", envPrefetch, s)
@@ -88,8 +88,12 @@ type prefetchConfig struct {
 	DecayTokens int
 }
 
+// Router look-ahead with 8 experts per visit won the real-weights comparison
+// (2026-11-21, 1.5 GB budget, threshold weight 0.08): read wait 50.8 -> 30.4
+// ms/token, 139 -> 120 ms/token, recall 75%, 45 wasted reads per token. N 16
+// and the co-occurrence predictor wasted more reads than they saved.
 func defaultPrefetchConfig() prefetchConfig {
-	return prefetchConfig{Predictor: prefetchBoth, N: 16, Depth: 1, PoolBytes: 128e6, DecayTokens: 128}
+	return prefetchConfig{Predictor: prefetchRouter, N: 8, Depth: 1, PoolBytes: 128e6, DecayTokens: 128}
 }
 
 func (p prefetchConfig) String() string {

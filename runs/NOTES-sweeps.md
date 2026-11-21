@@ -46,3 +46,16 @@ At 2.5 GB: weight 0.05 -> 59 fetches (0.7% mass dropped/visit); weight 0.08 -> 4
 | weight 0.05 / 0.08 renorm | 0.0042 / 0.0090 | | | | 73 / 53 | 143 / 123 |
 Default set to threshold weight 0.08 (knee). Renormalisation hurts. First attempt aborted: uncapped MLX buffer
 cache -> critical pressure; fixed with a 512 MB cap (OLLAMA_INKLING_MLX_CACHE_MB).
+
+## Prefetch on real weights (1.5 GB budget, threshold weight 0.08, eval_text, cooc warm-started from calib)
+| prefetch | ms/token | read wait ms/token | recall | prefetch reads/t | staged hits/t | wasted/t |
+|---|---|---|---|---|---|---|
+| off | 139 | 50.8 | - | 0 | 0 | 0 |
+| router 8 | 120 | 30.4 | 75% | 92 | 49 | 45 |
+| router 16 | 132 | 30.9 | 89% | 182 | 57 | 130 |
+| cooc 8 | 138 | 47.5 | 39% | 80 | 25 | 55 |
+| cooc 16 | 149 | 49.0 | 61% | 177 | 39 | 144 |
+| both 8 | 123 | 30.9 | - | 126 | 51 | 78 |
+KLD identical in every row (0.0062). Exact + router 8: KLD 0, top-1 100% -> bit-identical on real weights
+(141 ms/token, 104 fetched/token). Default set to router look-ahead, N 8. Skipped (user's call, for time):
+both 16, exact with the other settings.
