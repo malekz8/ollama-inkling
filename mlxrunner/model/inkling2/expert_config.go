@@ -27,6 +27,11 @@ const (
 	envExpertReaders    = "OLLAMA_INKLING_EXPERT_READERS"
 	envExpertPromote    = "OLLAMA_INKLING_EXPERT_PROMOTE"
 	envExpertFastTokens = "OLLAMA_INKLING_EXPERT_FAST_TOKENS"
+	envFastPolicy       = "OLLAMA_INKLING_FAST_POLICY"
+	envThresholdRule    = "OLLAMA_INKLING_THRESHOLD_RULE"
+	envThreshold        = "OLLAMA_INKLING_THRESHOLD"
+	envThresholdRenorm  = "OLLAMA_INKLING_THRESHOLD_RENORM"
+	envRouteTrace       = "OLLAMA_INKLING_ROUTE_TRACE"
 
 	// expertModeParameter is the Modelfile parameter (PARAMETER expert_mode
 	// exact|fast) read from the model's params layer at load.
@@ -42,11 +47,17 @@ const (
 	// expertModeExact keeps the model's routing and reads missing experts
 	// before the layer runs.
 	expertModeExact
+	// expertModeThreshold keeps the model's top-k and reads a missing expert
+	// only when the threshold rule says it matters; the others are dropped.
+	expertModeThreshold
 )
 
 func (m expertMode) String() string {
-	if m == expertModeExact {
+	switch m {
+	case expertModeExact:
 		return "exact"
+	case expertModeThreshold:
+		return "threshold"
 	}
 	return "fast"
 }
@@ -57,8 +68,10 @@ func parseExpertMode(s string) (expertMode, error) {
 		return expertModeFast, nil
 	case "exact":
 		return expertModeExact, nil
+	case "threshold":
+		return expertModeThreshold, nil
 	}
-	return 0, fmt.Errorf("Inkling2 expert_mode %q: want exact or fast", s)
+	return 0, fmt.Errorf("Inkling2 expert_mode %q: want exact, fast or threshold", s)
 }
 
 type expertCacheConfig struct {
@@ -77,10 +90,49 @@ type expertCacheConfig struct {
 	// that the fast mode routes among resident experts. Longer forwards
 	// (prefill) route exactly.
 	FastTokens int
+	// FastPolicy sets how the fast mode treats a chosen expert that is not
+	// resident: substitute the next resident expert, drop it (weight 0), or
+	// drop it and scale the other weights back to the original total.
+	FastPolicy fastPolicy
+	// Threshold is the threshold mode's rule for fetching missing experts.
+	Threshold thresholdPolicy
+	// RouteTrace appends one binary record per (token row, MoE visit) to
+	// this file (see route_trace.go).
+	RouteTrace string
+}
+
+type fastPolicy int
+
+const (
+	fastSubstitute fastPolicy = iota
+	fastDrop
+	fastDropRenorm
+)
+
+func parseFastPolicy(s string) (fastPolicy, error) {
+	switch s {
+	case "", "substitute":
+		return fastSubstitute, nil
+	case "drop":
+		return fastDrop, nil
+	case "drop-renorm":
+		return fastDropRenorm, nil
+	}
+	return 0, fmt.Errorf("%s %q: want substitute, drop or drop-renorm", envFastPolicy, s)
+}
+
+func (p fastPolicy) String() string {
+	switch p {
+	case fastDrop:
+		return "drop"
+	case fastDropRenorm:
+		return "drop-renorm"
+	}
+	return "substitute"
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):
@@ -181,7 +233,14 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 	if cfg.Mode, err = parseExpertMode(mode); err != nil {
 		return cfg, false, err
 	}
+	if cfg.FastPolicy, err = parseFastPolicy(os.Getenv(envFastPolicy)); err != nil {
+		return cfg, false, err
+	}
+	if cfg.Threshold, err = parseThresholdPolicy(os.Getenv(envThresholdRule), os.Getenv(envThreshold), os.Getenv(envThresholdRenorm)); err != nil {
+		return cfg, false, err
+	}
 	cfg.RouteLog = os.Getenv(envRouteLog)
+	cfg.RouteTrace = os.Getenv(envRouteTrace)
 	for _, setting := range []struct {
 		name string
 		dst  *int

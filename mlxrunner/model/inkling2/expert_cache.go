@@ -34,6 +34,21 @@ type ExpertCacheStats struct {
 	Syncs     uint64 // fast-mode stream syncs to install experts
 	BytesRead int64  // bytes read from the blob files
 	Reads     int64
+	// TokenVisits counts (token row, MoE visit) pairs routed through slot
+	// banks. Dropped and DroppedMass count the threshold mode's dropped
+	// routes and their normalized routing weight (a token's top-k weights
+	// sum to 1 per visit, before route_scale).
+	TokenVisits uint64
+	Dropped     uint64
+	DroppedMass float64
+}
+
+// PerToken divides a counter by the tokens forwarded.
+func (s ExpertCacheStats) PerToken(v float64) float64 {
+	if s.Tokens == 0 {
+		return 0
+	}
+	return v / float64(s.Tokens)
 }
 
 func (s ExpertCacheStats) HitRate() float64 {
@@ -50,6 +65,9 @@ func (s ExpertCacheStats) LogValue() slog.Value {
 	}
 	return slog.GroupValue(
 		slog.String("mode", s.Mode),
+		slog.Float64("loads_per_token", s.PerToken(float64(s.Loads))),
+		slog.Float64("dropped_per_token", s.PerToken(float64(s.Dropped))),
+		slog.Float64("dropped_mass_per_token", s.PerToken(s.DroppedMass)),
 		slog.Float64("hit_rate", s.HitRate()),
 		slog.Float64("misses_per_token", missesPerToken),
 		slog.Float64("miss_mass", s.MissMass),
@@ -110,8 +128,9 @@ type expertCache struct {
 	statsMu sync.Mutex
 	stats   ExpertCacheStats
 
-	log  *routeLog
-	hook func(routeEvent)
+	log   *routeLog
+	trace *routeTrace
+	hook  func(routeEvent)
 
 	// checkInPlace (tests) counts slot writes that moved a bank's buffer.
 	checkInPlace bool
@@ -134,6 +153,24 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, c textConfig) *ex
 		cache.log = newRouteLog(cfg.RouteLog, cfg.RouteLogEvery, c.NumLayers, passes, c.Experts, cfg.Mode)
 	}
 	return cache
+}
+
+// openTrace starts the route trace once the per-layer expert sizes are
+// known. A trace that cannot be opened is reported and left off.
+func (c *expertCache) openTrace(m *targetModel) {
+	if c.cfg.RouteTrace == "" {
+		return
+	}
+	perExpert := make([]int64, len(c.store.layers))
+	for l := range c.store.layers {
+		perExpert[l] = c.store.layers[l].bytes()
+	}
+	t, err := openRouteTrace(c.cfg.RouteTrace, m.config, c.passes, c.cfg.Mode, perExpert)
+	if err != nil {
+		slog.Warn("Inkling2 route trace disabled", "path", c.cfg.RouteTrace, "error", err)
+		return
+	}
+	c.trace = t
 }
 
 // attach allocates the slot banks of every layer, fills them with the pinned
@@ -206,9 +243,11 @@ func (c *expertCache) attach(m *targetModel) error {
 	for _, b := range perExpert {
 		full += b * int64(c.experts)
 	}
+	c.openTrace(m)
 	slog.Info("Inkling2 SSD expert cache", "mode", c.cfg.Mode.String(), "slots", slots,
 		"resident_mb", float64(total)/1e6, "all_experts_mb", float64(full)/1e6,
-		"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "route_log", c.cfg.RouteLog)
+		"budget_mb", float64(c.cfg.BudgetBytes)/1e6, "route_log", c.cfg.RouteLog,
+		"threshold", c.cfg.Threshold.String(), "route_trace", c.cfg.RouteTrace)
 	return nil
 }
 
@@ -238,6 +277,11 @@ func (c *expertCache) endForward(hidden *mlx.Array, tokens int) *mlx.Array {
 	if c.log != nil {
 		c.log.tokens += tokens
 		c.log.forwards++
+	}
+	if c.trace != nil {
+		if err := c.trace.flush(); err != nil {
+			slog.Warn("Inkling2 route trace", "path", c.trace.path, "error", err)
+		}
 	}
 	if len(c.cur) == 0 {
 		return hidden
@@ -339,6 +383,19 @@ func (c *expertCache) countRoutes(routes, misses int) {
 	c.stats.Routes += uint64(routes)
 	c.stats.Misses += uint64(misses)
 	c.stats.Hits += uint64(routes - misses)
+	c.statsMu.Unlock()
+}
+
+func (c *expertCache) countDropped(routes int, mass float64) {
+	c.statsMu.Lock()
+	c.stats.Dropped += uint64(routes)
+	c.stats.DroppedMass += mass
+	c.statsMu.Unlock()
+}
+
+func (c *expertCache) countVisit(rows int) {
+	c.statsMu.Lock()
+	c.stats.TokenVisits += uint64(rows)
 	c.statsMu.Unlock()
 }
 
@@ -503,8 +560,60 @@ func (c *expertCache) Close() {
 		}
 		time.Sleep(time.Millisecond)
 	}
+	if c.trace != nil {
+		if err := c.trace.close(); err != nil {
+			slog.Warn("Inkling2 route trace", "path", c.trace.path, "error", err)
+		}
+		c.trace = nil
+	}
 	c.store.Close()
 	c.scope.Close()
+}
+
+// waitReads waits for the fast mode's reads in flight and drops finished
+// ones without installing them.
+func (c *expertCache) waitReads() {
+	for {
+		c.mu.Lock()
+		n := c.inflight
+		c.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.mu.Lock()
+	done := c.completed
+	c.completed = nil
+	c.mu.Unlock()
+	for _, in := range done {
+		c.release(in.buf)
+	}
+}
+
+// setPolicy switches the routing policy and puts every slot bank back into
+// its load-time state (plan order), with the counters cleared, so policies
+// can be compared from the same start.
+func (c *expertCache) setPolicy(mode expertMode, fast fastPolicy, threshold thresholdPolicy) error {
+	c.drain(true)
+	c.waitReads()
+	for _, s := range c.layers {
+		order, pinned := slotOrder(c.cfg.Plan.layer(s.layer), c.experts, s.slots)
+		if err := s.reset(order, pinned); err != nil {
+			return err
+		}
+	}
+	c.cfg.Mode, c.cfg.FastPolicy, c.cfg.Threshold = mode, fast, threshold
+	c.fast = false
+	c.statsMu.Lock()
+	c.stats = ExpertCacheStats{Mode: mode.String(), Slots: c.stats.Slots, Experts: c.stats.Experts, SlotBytes: c.stats.SlotBytes}
+	c.statsMu.Unlock()
+	c.store.bytesRead.Store(0)
+	c.store.reads.Store(0)
+	if c.trace != nil {
+		c.trace.mode = mode
+	}
+	return nil
 }
 
 // routeLog aggregates routing counts and mass per (layer, pass, expert) and

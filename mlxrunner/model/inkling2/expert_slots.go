@@ -97,10 +97,21 @@ func (s *expertSlots) idle() bool {
 	return s.marker == nil || s.marker.Available()
 }
 
-// install writes one expert's bytes into a slot. Each bank array is replaced
-// by its slice update; an array that nothing else references is donated, so
-// the write touches only the slot.
+// install writes one expert's bytes into a slot and maps the expert to it.
 func (s *expertSlots) install(slot, expert int, parts [expertParts][]byte) {
+	s.writeSlot(slot, parts)
+	if old := s.slotExpert[slot]; old >= 0 {
+		s.expertSlot[old] = -1
+		s.resident--
+	}
+	s.slotExpert[slot], s.expertSlot[expert] = expert, slot
+	s.resident++
+	s.dirty = true
+}
+
+// writeSlot replaces each bank array by its slice update; an array that
+// nothing else references is donated, so the write touches only the slot.
+func (s *expertSlots) writeSlot(slot int, parts [expertParts][]byte) {
 	tensors := s.cache.store.layers[s.layer].tensors()
 	mlx.Scoped(func() {
 		for i, arr := range s.arrays() {
@@ -116,13 +127,61 @@ func (s *expertSlots) install(slot, expert int, parts [expertParts][]byte) {
 			}
 		}
 	})
-	if old := s.slotExpert[slot]; old >= 0 {
-		s.expertSlot[old] = -1
-		s.resident--
+}
+
+// reset puts the layer back into its load-time state: the experts of order
+// in their slots (the first pinned of them pinned) and no use history. Only
+// slots holding another expert are read.
+func (s *expertSlots) reset(order []int, pinned int) error {
+	c := s.cache
+	var slots, experts []int
+	for slot := range s.slotExpert {
+		want := -1
+		if slot < len(order) {
+			want = order[slot]
+		}
+		if s.slotExpert[slot] != want && want >= 0 {
+			slots, experts = append(slots, slot), append(experts, want)
+		}
 	}
-	s.slotExpert[slot], s.expertSlot[expert] = expert, slot
-	s.resident++
+	if len(slots) != 0 {
+		size := c.store.layers[s.layer].bytes()
+		bufs := make([][]byte, len(slots))
+		dsts := make([][expertParts][]byte, len(slots))
+		for i := range slots {
+			bufs[i] = c.buffer(size)
+			dsts[i] = c.store.split(s.layer, bufs[i])
+		}
+		if err := c.store.readAll(s.layer, experts, dsts); err != nil {
+			return err
+		}
+		if !s.idle() {
+			mlx.Eval(s.marker)
+		}
+		mlx.DefaultStream().Synchronize()
+		for i, slot := range slots {
+			s.writeSlot(slot, dsts[i])
+			c.release(bufs[i])
+		}
+	}
+	for e := range s.expertSlot {
+		s.expertSlot[e] = -1
+	}
+	for slot := range s.slotExpert {
+		s.slotExpert[slot] = -1
+		if slot < len(order) {
+			s.slotExpert[slot], s.expertSlot[order[slot]] = order[slot], slot
+		}
+		s.pinned[slot] = slot < pinned
+	}
+	clear(s.reserved)
+	clear(s.fetching)
+	clear(s.lastUse)
+	clear(s.value)
+	s.resident = len(order)
 	s.dirty = true
+	s.syncMaps()
+	return nil
 }
 
 func (s *expertSlots) setMarker(out *mlx.Array) {
@@ -176,6 +235,7 @@ func (s *expertSlots) victimValue(slot int) float64 {
 func (s *expertSlots) forward(e routedExperts, flat, logits *mlx.Array, pass, tokens int, grouped bool) *mlx.Array {
 	c := s.cache
 	rows := flat.Dim(0)
+	c.countVisit(rows)
 	selection := routerSelection(logits, e.Bias)
 	var out *mlx.Array
 	switch {
@@ -186,7 +246,23 @@ func (s *expertSlots) forward(e routedExperts, flat, logits *mlx.Array, pass, to
 			c.addDelta(s, pass, false, indices, weights, nil)
 		}
 		c.countRoutes(rows*e.topK, 0)
+		s.traceRoutes(pass, c.fast, indices, weights, nil)
 		out = e.combine(flat, mlx.Take(s.Map, indices, 0), weights, grouped)
+	case c.fast && c.cfg.FastPolicy != fastSubstitute:
+		// The true top-k with absent experts weighted 0. Their slot id is a
+		// resident slot, so the gather stays valid and adds nothing.
+		indices, weights := routeFromSelection(selection, logits, e.topK, e.routeScale)
+		s.event(pass, true, logits, selection, indices)
+		c.addDelta(s, pass, true, indices, weights, s.Absent)
+		s.traceRoutes(pass, true, indices, weights, s.residency())
+		absent := mlx.Take(s.Absent, indices, 0).AsType(weights.DType())
+		kept := mlx.Mul(weights, mlx.AddScalar(mlx.MulScalar(absent, -1), 1))
+		if c.cfg.FastPolicy == fastDropRenorm {
+			total := mlx.Sum(weights, -1, true)
+			left := mlx.Maximum(mlx.Sum(kept, -1, true), mlx.MulScalar(total, 1e-3))
+			kept = mlx.Mul(kept, mlx.Div(total, left))
+		}
+		out = e.combine(flat, mlx.Take(s.Map, indices, 0), kept, grouped)
 	case c.fast:
 		// Top-k among the resident experts; the true top-k only feeds the
 		// miss counters and the promotion scores.
@@ -194,12 +270,34 @@ func (s *expertSlots) forward(e routedExperts, flat, logits *mlx.Array, pass, to
 		s.event(pass, true, logits, selection, indices)
 		trueIndices, trueWeights := routeFromSelection(selection, logits, e.topK, e.routeScale)
 		c.addDelta(s, pass, true, trueIndices, trueWeights, s.Absent)
+		s.traceRoutes(pass, true, trueIndices, trueWeights, s.residency())
 		out = e.combine(flat, mlx.Take(s.Map, indices, 0), weights, grouped)
+	case c.cfg.Mode == expertModeThreshold:
+		out = s.thresholdForward(e, flat, selection, logits, pass, grouped)
 	default:
 		out = s.exactForward(e, flat, selection, logits, pass, grouped)
 	}
 	s.setMarker(out)
 	return out
+}
+
+// traceRoutes writes a visit's true routes to the route trace. It reads them
+// on the CPU, which synchronizes visits that otherwise would not. resident is
+// the residency at routing time (nil: all resident); a route is kept (run on
+// its own expert) when its expert is resident.
+func (s *expertSlots) traceRoutes(pass int, fast bool, indices, weights *mlx.Array, resident []bool) {
+	t := s.cache.trace
+	if t == nil {
+		return
+	}
+	idArray, weightArray := indices.AsType(mlx.DTypeInt32), weights.AsType(mlx.DTypeFloat32)
+	mlx.Eval(idArray, weightArray)
+	ids, w := idArray.Ints(), weightArray.Floats()
+	routeResident := make([]bool, len(ids))
+	for p, id := range ids {
+		routeResident[p] = resident == nil || resident[id]
+	}
+	t.add(s.layer, pass, fast, ids, w, routeResident, routeResident)
 }
 
 func (s *expertSlots) event(pass int, fast bool, logits, selection, chosen *mlx.Array) {
@@ -230,6 +328,15 @@ func (s *expertSlots) exactForward(e routedExperts, flat, selection, logits *mlx
 	}
 	c.countRoutes(len(ids), misses)
 	c.clock++
+	if c.trace != nil {
+		w := weights.AsType(mlx.DTypeFloat32).Floats()
+		resident := make([]bool, len(ids))
+		keep := make([]bool, len(ids))
+		for p, id := range ids {
+			resident[p], keep[p] = s.expertSlot[id] >= 0, true
+		}
+		c.trace.add(s.layer, pass, false, ids, w, resident, keep)
+	}
 	if s.fits(need) {
 		s.load(need)
 		slotIDs := make([]uint32, len(ids))

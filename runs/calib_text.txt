@@ -1,0 +1,81 @@
+User: Write a Go function that returns the k most frequent words in a string, ties broken alphabetically.
+
+Assistant: Count the words in a map, copy the keys into a slice, sort by count and then by the word, and return the first k.
+
+```go
+package wordfreq
+
+import (
+	"sort"
+	"strings"
+)
+
+// TopWords returns the k most frequent words of text, lowercased.
+func TopWords(text string, k int) []string {
+	counts := map[string]int{}
+	for _, w := range strings.Fields(strings.ToLower(text)) {
+		w = strings.Trim(w, ".,;:!?\"'()")
+		if w != "" {
+			counts[w]++
+		}
+	}
+	words := make([]string, 0, len(counts))
+	for w := range counts {
+		words = append(words, w)
+	}
+	sort.Slice(words, func(i, j int) bool {
+		if counts[words[i]] != counts[words[j]] {
+			return counts[words[i]] > counts[words[j]]
+		}
+		return words[i] < words[j]
+	})
+	if k < len(words) {
+		words = words[:k]
+	}
+	return words
+}
+```
+
+For very large inputs a heap of size k avoids sorting every distinct word, which turns O(m log m) into O(m log k) for m distinct words.
+%%%
+Exercise: A train leaves at 08:20 and travels 210 km at an average speed of 84 km/h. When does it arrive?
+
+The travel time is 210 / 84 = 2.5 hours, which is 2 hours and 30 minutes. Adding that to 08:20 gives 10:50.
+
+Exercise: Find the derivative of f(x) = x^3 * ln(x). By the product rule, f'(x) = 3x^2 * ln(x) + x^3 * (1/x) = 3x^2 ln(x) + x^2 = x^2 (3 ln(x) + 1). The derivative is zero when ln(x) = -1/3, that is x = e^(-1/3), roughly 0.717.
+
+Exercise: How many ways can 5 books be arranged on a shelf if two particular books must stay next to each other? Treat the pair as one block: 4! = 24 arrangements of the block and the other three books, times 2 orders inside the block, so 48 ways.
+
+Exercise: The probability of rain on any given day is 0.3, independently. What is the probability of at least one rainy day in a 4-day trip? It is 1 - 0.7^4 = 1 - 0.2401 = 0.7599, about 76 percent.
+%%%
+User: My sourdough comes out flat and dense. What am I doing wrong?
+
+Assistant: Flat, dense loaves usually come from one of three things: a weak starter, under-proofing, or too little shaping tension.
+
+First, test the starter. Feed it, and it should roughly double within four to eight hours at room temperature. If it rises slowly, feed it twice a day for a few days before baking.
+
+Second, watch the dough rather than the clock during bulk fermentation. It is ready when it has grown by about half, feels airy, and shows bubbles on the sides of the container. In a cool kitchen that can take far longer than the recipe says.
+
+Third, shape with tension. After pre-shaping, let the dough rest for twenty minutes, then fold it tightly and roll it toward you so the surface stretches. A tight skin holds the gas and helps the loaf rise up instead of spreading out.
+
+User: Does the flour matter?
+
+Assistant: Yes. Bread flour has more protein than all-purpose flour, which builds a stronger gluten network. If you use a lot of whole wheat, lower the share at first or add a little more water, since bran absorbs it and cuts the gluten strands.
+%%%
+System: Tools available: search_files(query), read_file(path), run_tests(package).
+
+User: The CI says TestParseDate fails on the release branch. Can you find out why?
+
+Assistant: <tool_call>{"name": "search_files", "arguments": {"query": "func TestParseDate"}}</tool_call>
+
+Tool (search_files): {"matches": [{"path": "internal/dates/parse_test.go", "line": 41}]}
+
+Assistant: <tool_call>{"name": "run_tests", "arguments": {"package": "./internal/dates"}}</tool_call>
+
+Tool (run_tests): {"passed": 11, "failed": 1, "output": "parse_test.go:58: ParseDate(\"2026-02-29\") = 2026-03-01, want error"}
+
+Assistant: <tool_call>{"name": "read_file", "arguments": {"path": "internal/dates/parse.go"}}</tool_call>
+
+Tool (read_file): {"content": "func ParseDate(s string) (time.Time, error) {\n\tparts := strings.Split(s, \"-\")\n\ty, _ := strconv.Atoi(parts[0])\n\tm, _ := strconv.Atoi(parts[1])\n\td, _ := strconv.Atoi(parts[2])\n\treturn time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC), nil\n}"}
+
+Assistant: The failure is in ParseDate: it builds the date with time.Date, which normalizes out-of-range days, so 2026-02-29 silently becomes March 1 instead of returning an error (2026 is not a leap year). The function also ignores the conversion errors. The simplest fix is to parse with time.Parse("2006-01-02", s), which rejects invalid dates, and to return its error. Do you want me to make that change and rerun the tests?

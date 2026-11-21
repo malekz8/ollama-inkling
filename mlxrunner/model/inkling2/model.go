@@ -217,6 +217,9 @@ func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
 func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
 	if m.experts != nil {
 		m.experts.beginForward(b.InputIDs.Dim(1))
+		if t := m.experts.trace; t != nil {
+			t.beginForward(b.SeqOffsets, b.InputIDs.Dim(0), b.InputIDs.Dim(1))
+		}
 	}
 	embeddings := m.embedTokens(b.InputIDs)
 	state := residualStream{partial: m.imageEmbeddings(b, embeddings)}

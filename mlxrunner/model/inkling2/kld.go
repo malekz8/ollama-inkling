@@ -1,0 +1,748 @@
+package inkling2
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"maps"
+	"math"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/tokenizer"
+)
+
+// ExpertPolicy is an SSD expert cache routing policy, for offline
+// evaluation (cmd/inkling-kld). Spec strings:
+//
+//	exact
+//	fast | fast:substitute | fast:drop | fast:drop-renorm
+//	threshold:weight:<tau>[:renorm]   (or weight:<tau>[:renorm])
+//	threshold:mass:<tau>[:renorm]     (or mass:<tau>[:renorm])
+//	threshold:rank:<r>[:renorm]       (or rank:<r>[:renorm])
+type ExpertPolicy struct {
+	mode      expertMode
+	fast      fastPolicy
+	threshold thresholdPolicy
+}
+
+func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(spec)), ":")
+	switch parts[0] {
+	case "weight", "mass", "rank":
+		parts = append([]string{"threshold"}, parts...)
+	}
+	var p ExpertPolicy
+	var err error
+	switch parts[0] {
+	case "exact":
+		if len(parts) != 1 {
+			return p, fmt.Errorf("policy %q: exact takes no options", spec)
+		}
+		p.mode = expertModeExact
+	case "fast":
+		p.mode = expertModeFast
+		if len(parts) > 2 {
+			return p, fmt.Errorf("policy %q: want fast[:substitute|drop|drop-renorm]", spec)
+		}
+		if len(parts) == 2 {
+			if p.fast, err = parseFastPolicy(parts[1]); err != nil {
+				return p, err
+			}
+		}
+	case "threshold":
+		p.mode = expertModeThreshold
+		if len(parts) < 3 || len(parts) > 4 || (len(parts) == 4 && parts[3] != "renorm") {
+			return p, fmt.Errorf("policy %q: want threshold:<weight|mass|rank>:<tau>[:renorm]", spec)
+		}
+		renorm := "0"
+		if len(parts) == 4 {
+			renorm = "1"
+		}
+		if p.threshold, err = parseThresholdPolicy(parts[1], parts[2], renorm); err != nil {
+			return p, err
+		}
+	default:
+		return p, fmt.Errorf("policy %q: want exact, fast[:...] or threshold:<rule>:<tau>", spec)
+	}
+	return p, nil
+}
+
+func (p ExpertPolicy) String() string {
+	switch p.mode {
+	case expertModeExact:
+		return "exact"
+	case expertModeThreshold:
+		return "threshold:" + p.threshold.String()
+	}
+	return "fast:" + p.fast.String()
+}
+
+// SetExpertPolicy switches the SSD expert cache's policy and resets every
+// slot bank to its load-time contents and the counters to zero.
+func (m *targetModel) SetExpertPolicy(p ExpertPolicy) error {
+	if m.experts == nil {
+		return errors.New("the Inkling2 SSD expert cache is off")
+	}
+	return m.experts.setPolicy(p.mode, p.fast, p.threshold)
+}
+
+// TeacherForced runs a fixed token stream through the model one token per
+// forward (after an optional prefill) and compares each position's
+// next-token distribution under SSD expert cache policies with the exact
+// model's.
+type TeacherForced struct {
+	root    *model.Root
+	m       *targetModel
+	weights *mlx.Scope
+	closed  bool
+}
+
+// OpenTeacherForced reads a model's manifest and config the way the runner
+// does (model.Open, model.New), without loading weights. The expert cache
+// must be enabled (OLLAMA_INKLING_EXPERT_BUDGET_MB or a plan budget).
+func OpenTeacherForced(name string) (*TeacherForced, error) {
+	root, err := model.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	mm, err := model.New(root)
+	if err != nil {
+		return nil, err
+	}
+	m, ok := mm.(*targetModel)
+	if !ok {
+		return nil, fmt.Errorf("%s is not an Inkling2 model", name)
+	}
+	if m.experts == nil {
+		return nil, errors.New("the SSD expert cache is off: set OLLAMA_INKLING_EXPERT_BUDGET_MB (oQ checkpoints only)")
+	}
+	return &TeacherForced{root: root, m: m}, nil
+}
+
+// FixedBytes is the size of the tensors loaded into RAM (all but the expert
+// banks and the vision tower).
+func (t *TeacherForced) FixedBytes() int64 {
+	skipped := map[string]bool{}
+	for _, name := range t.m.SkippedTensorNames() {
+		skipped[name] = true
+	}
+	var n int64
+	for _, layer := range t.root.Manifest.TensorLayers() {
+		if !skipped[layer.Name] {
+			n += layer.Size
+		}
+	}
+	return n
+}
+
+// BudgetBytes is the resident expert budget.
+func (t *TeacherForced) BudgetBytes() int64 { return t.m.experts.cfg.BudgetBytes }
+
+// KVBytes estimates the attention and convolution caches for a context of
+// ctx tokens: bf16 keys and values per visit, local layers capped at the
+// sliding window.
+func (t *TeacherForced) KVBytes(ctx int) int64 {
+	c := t.m.config
+	local := map[int]bool{}
+	for _, l := range c.LocalLayers {
+		local[l] = true
+	}
+	var n int64
+	for _, visit := range t.m.plan {
+		tokens, width := ctx, c.KVHeads*c.HeadDim
+		if local[visit.layer] {
+			tokens, width = min(ctx, c.Window), c.LocalKVHeads*c.LocalHeadDim
+		}
+		n += int64(2*2*tokens*width) + int64(2*(c.ConvTaps-1)*(2*width+2*c.HiddenSize))
+	}
+	return n
+}
+
+// Tokenizer returns the model's tokenizer.
+func (t *TeacherForced) Tokenizer() *tokenizer.Tokenizer { return t.m.tok }
+
+// Load loads the weights as the runner does: the manifest tensors (without
+// the skipped ones), LoadWeights (which fills the expert slot banks), then
+// one evaluation of every model array.
+func (t *TeacherForced) Load() error {
+	var err error
+	weights := mlx.ScopedArrays(func() []*mlx.Array {
+		tensors, e := model.LoadManifestTensors(t.root, t.m.SkippedTensorNames())
+		if e != nil {
+			err = e
+			return nil
+		}
+		if mlx.MetalIsAvailable() {
+			mlx.Eval(slices.Collect(maps.Values(tensors))...)
+		}
+		if err = t.m.LoadWeights(tensors); err != nil {
+			return nil
+		}
+		return mlx.Collect(t.m)
+	})
+	if err != nil {
+		return err
+	}
+	mlx.Eval(weights...)
+	mlx.ClearCache()
+	t.weights = mlx.NewScope()
+	t.weights.Attach(weights...)
+	mlx.EnableCompile()
+	return nil
+}
+
+// Close releases the expert cache and the weights.
+func (t *TeacherForced) Close() {
+	if t.closed {
+		return
+	}
+	t.closed = true
+	if t.m.experts != nil {
+		t.m.experts.Close()
+	}
+	if t.weights != nil {
+		t.weights.Close()
+		t.weights = nil
+	}
+}
+
+// TeacherForcedOptions configures a run.
+type TeacherForcedOptions struct {
+	// Docs are token sequences; each starts with empty caches and is cut
+	// into windows of at most Context tokens (each window starts empty too).
+	Docs    [][]int32
+	Context int
+	// Prefill tokens of each window run in one forward and are not scored;
+	// every later token is its own forward (a decode step) and is scored.
+	Prefill int
+	// TopK is the number of reference log-probabilities kept per position
+	// (0: the full vocabulary).
+	TopK int
+	// RefPath is the reference file. It is reused when its header matches
+	// the tokens and settings, else the exact policy runs first and writes it.
+	RefPath  string
+	Policies []ExpertPolicy
+	// Progress, if set, receives a line per finished window.
+	Progress io.Writer
+}
+
+// PolicyResult summarizes one policy against the exact reference. KLD is
+// KL(exact || policy) of the next-token distribution in nats. Per-token
+// counters cover the scored decode steps only; fetched counts experts read
+// into slots (in fast mode: promotions), dropped counts routes run without
+// their expert (fast mode: missed routes, dropped or substituted) and their
+// normalized routing weight (each visit's top-k weights sum to 1).
+type PolicyResult struct {
+	Policy        string  `json:"policy"`
+	BudgetMB      float64 `json:"budget_mb"`
+	Slots         int     `json:"slots"`
+	Positions     int     `json:"positions"`
+	Reference     bool    `json:"reference,omitempty"`
+	RefTopK       int     `json:"ref_topk"`
+	RefTailMass   float64 `json:"ref_tail_mass_mean"`
+	KLDMean       float64 `json:"kld_mean"`
+	KLDP50        float64 `json:"kld_p50"`
+	KLDP95        float64 `json:"kld_p95"`
+	KLDP99        float64 `json:"kld_p99"`
+	KLDMax        float64 `json:"kld_max"`
+	KLDOver01     float64 `json:"kld_frac_over_0.1"`
+	Top1Agree     float64 `json:"top1_agree"`
+	NLLExact      float64 `json:"nll_exact_mean"`
+	NLLDelta      float64 `json:"nll_delta_mean"`
+	Fetched       float64 `json:"fetched_per_token"`
+	Dropped       float64 `json:"dropped_routes_per_token"`
+	DroppedMass   float64 `json:"dropped_mass_per_token"`
+	DroppedPerVis float64 `json:"dropped_mass_per_visit"`
+	HitRate       float64 `json:"hit_rate"`
+	ReadMB        float64 `json:"read_mb_per_token"`
+	MsPerToken    float64 `json:"ms_per_token"`
+	WallSeconds   float64 `json:"wall_s"`
+	MLXPeakMB     float64 `json:"mlx_peak_mb"`
+}
+
+// refRecord is one scored position of the exact model.
+type refRecord struct {
+	next   int32   // the next token, -1 at the end of a window
+	lpNext float32 // its log-probability
+	tail   float32 // probability outside ids
+	ids    []int32 // top-k tokens, most likely first
+	lps    []float32
+}
+
+const refMagic = "IKRF"
+
+type refHeader struct {
+	Magic     [4]byte
+	Version   uint32
+	TopK      uint32
+	Vocab     uint32
+	Positions uint32
+	Context   uint32
+	Prefill   uint32
+	Hash      uint64
+}
+
+func (o TeacherForcedOptions) hash(vocab int) uint64 {
+	h := fnv.New64a()
+	for _, doc := range o.Docs {
+		binary.Write(h, binary.LittleEndian, int32(len(doc)))
+		binary.Write(h, binary.LittleEndian, doc)
+	}
+	binary.Write(h, binary.LittleEndian, [4]int32{int32(o.Context), int32(o.Prefill), int32(o.TopK), int32(vocab)})
+	return h.Sum64()
+}
+
+// window is a slice of a document scored with fresh caches.
+type window struct{ ids []int32 }
+
+func (o TeacherForcedOptions) windows() []window {
+	var ws []window
+	for _, doc := range o.Docs {
+		for start := 0; start < len(doc); start += o.Context {
+			if w := doc[start:min(len(doc), start+o.Context)]; len(w) > o.Prefill {
+				ws = append(ws, window{w})
+			}
+		}
+	}
+	return ws
+}
+
+func (o TeacherForcedOptions) positions() int {
+	n := 0
+	for _, w := range o.windows() {
+		n += len(w.ids) - o.Prefill
+	}
+	return n
+}
+
+// Run evaluates the policies; emit receives each result as it finishes.
+func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) error) error {
+	if o.Context < 2 || o.Prefill < 0 || o.Prefill >= o.Context {
+		return fmt.Errorf("want context >= 2 and 0 <= prefill < context")
+	}
+	vocab := t.m.config.UnpaddedVocab
+	k := o.TopK
+	if k <= 0 || k > vocab {
+		k = vocab
+	}
+	o.TopK = k
+	header := refHeader{Version: 1, TopK: uint32(k), Vocab: uint32(vocab), Positions: uint32(o.positions()),
+		Context: uint32(o.Context), Prefill: uint32(o.Prefill), Hash: o.hash(vocab)}
+	copy(header.Magic[:], refMagic)
+	if header.Positions == 0 {
+		return errors.New("no positions to score: the documents are shorter than the prefill")
+	}
+
+	if !refMatches(o.RefPath, header) {
+		res, err := t.runReference(o, header)
+		if err != nil {
+			return err
+		}
+		if err := emit(res); err != nil {
+			return err
+		}
+	}
+	for _, p := range o.Policies {
+		res, err := t.runPolicy(o, header, p)
+		if err != nil {
+			return fmt.Errorf("policy %s: %w", p, err)
+		}
+		if err := emit(res); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func refMatches(path string, want refHeader) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var got refHeader
+	if binary.Read(f, binary.LittleEndian, &got) != nil || got != want {
+		return false
+	}
+	info, err := f.Stat()
+	size := int64(binary.Size(want)) + int64(want.Positions)*int64(12+8*want.TopK)
+	return err == nil && info.Size() == size
+}
+
+// stepFunc scores one decode step: token i of window w and its next-token
+// log-probabilities.
+type stepFunc func(w window, i int, lp *mlx.Array) error
+
+// sweep runs every window: the prefill forward, then one forward per later
+// token, calling score with the log-probabilities [vocab] (float32) of each
+// decode step. It returns the summed decode-step time and the expert cache
+// counters of the decode steps.
+func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Duration, ExpertCacheStats, error) {
+	vocab := t.m.config.UnpaddedVocab
+	var elapsed time.Duration
+	var total ExpertCacheStats
+	var err error
+	for wi, w := range o.windows() {
+		states := t.m.NewCaches()
+		layers := cache.Layers(states)
+		forward := func(from, to int) *mlx.Array {
+			b := &batch.Batch{
+				InputIDs:   mlx.FromValues(w.ids[from:to], 1, to-from),
+				SeqOffsets: []int32{int32(from)}, SeqQueryLens: []int32{int32(to - from)},
+			}
+			hidden, _ := t.m.Forward(b, layers)
+			return hidden
+		}
+		if o.Prefill > 0 {
+			mlx.Scoped(func() { mlx.Eval(forward(0, o.Prefill)) })
+		}
+		t.m.experts.drain(true)
+		before := t.m.experts.Stats()
+		for i := o.Prefill; i < len(w.ids) && err == nil; i++ {
+			mlx.Scoped(func() {
+				start := time.Now()
+				hidden := forward(i, i+1)
+				logits := t.m.Unembed(hidden).AsType(mlx.DTypeFloat32).Reshape(-1)
+				if logits.Dim(0) > vocab {
+					logits = logits.Slice(mlx.Slice(0, vocab))
+				}
+				lp := mlx.Sub(logits, logits.LogsumexpAxis(0, true))
+				mlx.Eval(lp)
+				elapsed += time.Since(start)
+				err = score(w, i, lp)
+			})
+		}
+		t.m.experts.drain(true)
+		after := t.m.experts.Stats()
+		total = addStats(total, subStats(after, before))
+		for _, s := range states {
+			s.Free()
+		}
+		if err != nil {
+			return 0, total, err
+		}
+		if o.Progress != nil {
+			fmt.Fprintf(o.Progress, "  window %d/%d: %d tokens, %.0f ms/token so far\n", wi+1, len(o.windows()), len(w.ids),
+				float64(elapsed.Milliseconds())/math.Max(1, float64(total.Tokens)))
+		}
+	}
+	return elapsed, total, nil
+}
+
+func subStats(a, b ExpertCacheStats) ExpertCacheStats {
+	a.Tokens -= b.Tokens
+	a.Forwards -= b.Forwards
+	a.Routes -= b.Routes
+	a.Hits -= b.Hits
+	a.Misses -= b.Misses
+	a.MissMass -= b.MissMass
+	a.RouteMass -= b.RouteMass
+	a.Loads -= b.Loads
+	a.Syncs -= b.Syncs
+	a.BytesRead -= b.BytesRead
+	a.Reads -= b.Reads
+	a.TokenVisits -= b.TokenVisits
+	a.Dropped -= b.Dropped
+	a.DroppedMass -= b.DroppedMass
+	return a
+}
+
+func addStats(a, b ExpertCacheStats) ExpertCacheStats {
+	a.Mode, a.Slots, a.Experts, a.SlotBytes = b.Mode, b.Slots, b.Experts, b.SlotBytes
+	a.Tokens += b.Tokens
+	a.Forwards += b.Forwards
+	a.Routes += b.Routes
+	a.Hits += b.Hits
+	a.Misses += b.Misses
+	a.MissMass += b.MissMass
+	a.RouteMass += b.RouteMass
+	a.Loads += b.Loads
+	a.Syncs += b.Syncs
+	a.BytesRead += b.BytesRead
+	a.Reads += b.Reads
+	a.TokenVisits += b.TokenVisits
+	a.Dropped += b.Dropped
+	a.DroppedMass += b.DroppedMass
+	return a
+}
+
+func (t *TeacherForced) newResult(p string, h refHeader, elapsed time.Duration, s ExpertCacheStats, wall time.Duration) PolicyResult {
+	r := PolicyResult{
+		Policy: p, BudgetMB: float64(t.BudgetBytes()) / 1e6, Slots: s.Slots, Positions: int(h.Positions), RefTopK: int(h.TopK),
+		Fetched: s.PerToken(float64(s.Loads)), Dropped: s.PerToken(float64(s.Dropped)), DroppedMass: s.PerToken(s.DroppedMass),
+		HitRate: s.HitRate(), ReadMB: s.PerToken(float64(s.BytesRead) / 1e6),
+		MsPerToken:  float64(elapsed.Microseconds()) / 1e3 / math.Max(1, float64(h.Positions)),
+		WallSeconds: wall.Seconds(), MLXPeakMB: float64(mlx.PeakMemory()) / 1e6,
+	}
+	if t.m.experts.cfg.Mode == expertModeFast {
+		// The fast mode drops or substitutes its missed routes.
+		s.Dropped, s.DroppedMass = s.Misses, s.MissMass/float64(t.m.config.RouteScale)
+		r.Dropped, r.DroppedMass = s.PerToken(float64(s.Dropped)), s.PerToken(s.DroppedMass)
+	}
+	if s.TokenVisits > 0 {
+		r.DroppedPerVis = s.DroppedMass / float64(s.TokenVisits)
+	}
+	return r
+}
+
+// runReference runs the exact policy and writes the reference file.
+func (t *TeacherForced) runReference(o TeacherForcedOptions, h refHeader) (PolicyResult, error) {
+	if err := t.m.SetExpertPolicy(ExpertPolicy{mode: expertModeExact}); err != nil {
+		return PolicyResult{}, err
+	}
+	tmp := o.RefPath + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return PolicyResult{}, err
+	}
+	defer os.Remove(tmp)
+	bw := bufio.NewWriterSize(f, 1<<20)
+	if err := binary.Write(bw, binary.LittleEndian, h); err != nil {
+		f.Close()
+		return PolicyResult{}, err
+	}
+	k := int(h.TopK)
+	var nll, tail float64
+	scored := 0
+	mlx.ResetPeakMemory()
+	wall := time.Now()
+	elapsed, stats, err := t.sweep(o, func(w window, i int, lp *mlx.Array) error {
+		rec := refRecord{next: -1}
+		var idx *mlx.Array
+		if k >= lp.Dim(0) {
+			idx = mlx.Arange(0, float64(lp.Dim(0)), 1, mlx.DTypeInt32)
+		} else {
+			idx = mlx.Argpartition(mlx.Neg(lp), k-1, 0).Slice(mlx.Slice(0, k)).AsType(mlx.DTypeInt32)
+		}
+		vals := mlx.Take(lp, idx, 0)
+		mlx.Eval(idx, vals)
+		ids, lps := idx.Ints(), vals.Floats()
+		order := make([]int, k)
+		for j := range order {
+			order[j] = j
+		}
+		slices.SortStableFunc(order, func(a, b int) int {
+			if lps[a] != lps[b] {
+				if lps[a] > lps[b] {
+					return -1
+				}
+				return 1
+			}
+			return int(ids[a] - ids[b])
+		})
+		rec.ids, rec.lps = make([]int32, k), make([]float32, k)
+		var mass float64
+		for j, at := range order {
+			rec.ids[j], rec.lps[j] = ids[at], lps[at]
+			mass += math.Exp(float64(lps[at]))
+		}
+		rec.tail = float32(max(0, 1-mass))
+		if i+1 < len(w.ids) {
+			rec.next = w.ids[i+1]
+			rec.lpNext = mlx.Take(lp, mlx.FromValues([]int32{rec.next}, 1), 0).Floats()[0]
+			nll -= float64(rec.lpNext)
+			scored++
+		}
+		tail += float64(rec.tail)
+		return writeRef(bw, rec)
+	})
+	if err == nil {
+		err = bw.Flush()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, o.RefPath)
+	}
+	if err != nil {
+		return PolicyResult{}, err
+	}
+	r := t.newResult("exact", h, elapsed, stats, time.Since(wall))
+	r.Reference, r.Top1Agree = true, 1
+	r.RefTailMass = tail / float64(h.Positions)
+	if scored > 0 {
+		r.NLLExact = nll / float64(scored)
+	}
+	return r, nil
+}
+
+func writeRef(w io.Writer, r refRecord) error {
+	if err := binary.Write(w, binary.LittleEndian, [3]uint32{uint32(r.next), math.Float32bits(r.lpNext), math.Float32bits(r.tail)}); err != nil {
+		return err
+	}
+	if err := binary.Write(w, binary.LittleEndian, r.ids); err != nil {
+		return err
+	}
+	return binary.Write(w, binary.LittleEndian, r.lps)
+}
+
+func readRef(r io.Reader, k int, rec *refRecord) error {
+	var head [3]uint32
+	if err := binary.Read(r, binary.LittleEndian, &head); err != nil {
+		return err
+	}
+	rec.next, rec.lpNext, rec.tail = int32(head[0]), math.Float32frombits(head[1]), math.Float32frombits(head[2])
+	if len(rec.ids) != k {
+		rec.ids, rec.lps = make([]int32, k), make([]float32, k)
+	}
+	if err := binary.Read(r, binary.LittleEndian, rec.ids); err != nil {
+		return err
+	}
+	return binary.Read(r, binary.LittleEndian, rec.lps)
+}
+
+// refKLD is KL(p || q) over the reference's top-k tokens plus one bucket for
+// the rest: sum_i p_i (log p_i - log q_i) + p_tail log(p_tail / q_tail). By
+// the log-sum inequality it is a lower bound of the full-vocabulary KLD and
+// equals it when k is the vocabulary. Both tails come from the stored
+// float32 values, so identical distributions give exactly 0.
+func refKLD(rec *refRecord, lq []float32) float64 {
+	var kld, pMass, qMass float64
+	for j, lpv := range rec.lps {
+		p := math.Exp(float64(lpv))
+		kld += p * (float64(lpv) - float64(lq[j]))
+		pMass += p
+		qMass += math.Exp(float64(lq[j]))
+	}
+	if pt := 1 - pMass; pt > 1e-9 {
+		kld += pt * (math.Log(pt) - math.Log(max(1-qMass, 1e-30)))
+	}
+	return max(kld, 0)
+}
+
+// runPolicy replays the reference positions under a policy.
+func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertPolicy) (PolicyResult, error) {
+	if err := t.m.SetExpertPolicy(p); err != nil {
+		return PolicyResult{}, err
+	}
+	f, err := os.Open(o.RefPath)
+	if err != nil {
+		return PolicyResult{}, err
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 1<<20)
+	if _, err := br.Discard(binary.Size(h)); err != nil {
+		return PolicyResult{}, err
+	}
+	k := int(h.TopK)
+	var rec refRecord
+	klds := make([]float64, 0, h.Positions)
+	var nllExact, nllDelta, tail float64
+	agree, scored := 0, 0
+	mlx.ResetPeakMemory()
+	wall := time.Now()
+	elapsed, stats, err := t.sweep(o, func(w window, i int, lp *mlx.Array) error {
+		if err := readRef(br, k, &rec); err != nil {
+			return fmt.Errorf("read reference: %w", err)
+		}
+		idx := mlx.FromValues(rec.ids, k)
+		q := mlx.Take(lp, idx, 0)
+		arg := lp.Argmax(0, false).AsType(mlx.DTypeInt32)
+		outputs := []*mlx.Array{q, arg}
+		var qNext *mlx.Array
+		if rec.next >= 0 {
+			qNext = mlx.Take(lp, mlx.FromValues([]int32{rec.next}, 1), 0)
+			outputs = append(outputs, qNext)
+		}
+		mlx.Eval(outputs...)
+		klds = append(klds, refKLD(&rec, q.Floats()))
+		if arg.Int() == rec.ids[0] {
+			agree++
+		}
+		if qNext != nil {
+			nllExact -= float64(rec.lpNext)
+			nllDelta += float64(rec.lpNext) - float64(qNext.Floats()[0])
+			scored++
+		}
+		tail += float64(rec.tail)
+		return nil
+	})
+	if err != nil {
+		return PolicyResult{}, err
+	}
+	r := t.newResult(p.String(), h, elapsed, stats, time.Since(wall))
+	n := float64(len(klds))
+	r.RefTailMass = tail / n
+	r.Top1Agree = float64(agree) / n
+	if scored > 0 {
+		r.NLLExact, r.NLLDelta = nllExact/float64(scored), nllDelta/float64(scored)
+	}
+	var sum float64
+	over := 0
+	for _, v := range klds {
+		sum += v
+		if v > 0.1 {
+			over++
+		}
+	}
+	r.KLDMean, r.KLDOver01 = sum/n, float64(over)/n
+	sorted := slices.Clone(klds)
+	slices.Sort(sorted)
+	quantile := func(q float64) float64 { return sorted[min(len(sorted)-1, int(math.Floor(q*float64(len(sorted)))))] }
+	r.KLDP50, r.KLDP95, r.KLDP99, r.KLDMax = quantile(0.5), quantile(0.95), quantile(0.99), sorted[len(sorted)-1]
+	return r, nil
+}
+
+// ParseTokenFile reads whitespace- or comma-separated token ids; a line
+// holding only "%%%" starts a new document.
+func ParseTokenFile(data string) ([][]int32, error) {
+	var docs [][]int32
+	var cur []int32
+	for line := range strings.SplitSeq(data, "\n") {
+		if strings.TrimSpace(line) == docSeparator {
+			if len(cur) != 0 {
+				docs = append(docs, cur)
+			}
+			cur = nil
+			continue
+		}
+		for _, f := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '[' || r == ']' || r == '\r' }) {
+			v, err := strconv.ParseInt(f, 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("token %q: %w", f, err)
+			}
+			cur = append(cur, int32(v))
+		}
+	}
+	if len(cur) != 0 {
+		docs = append(docs, cur)
+	}
+	return docs, nil
+}
+
+// docSeparator on a line of its own splits a text or token file into
+// documents.
+const docSeparator = "%%%"
+
+// SplitDocuments splits text at lines holding only "%%%".
+func SplitDocuments(text string) []string {
+	var docs []string
+	var cur []string
+	flush := func() {
+		if s := strings.Join(cur, "\n"); strings.TrimSpace(s) != "" {
+			docs = append(docs, s)
+		}
+		cur = nil
+	}
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.TrimSpace(line) == docSeparator {
+			flush()
+			continue
+		}
+		cur = append(cur, line)
+	}
+	flush()
+	return docs
+}

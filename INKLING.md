@@ -118,3 +118,32 @@ RAM gate allowed only ~3.3 GB (5.8 GB reclaimable with other apps open), so the 
   (`inkling2-mini:oq25e` = fast default, `inkling2-mini:oq25e-exact`). Env `OLLAMA_INKLING_EXPERT_MODE` overrides the tag.
 - Next: larger budgets need more free RAM (quit other apps); calibrate (route log) to build plan.json; fast mode
   must be gated on miss mass.
+
+## Threshold mode, route trace, KLD tool (2026-11-21, uncommitted, tests on the tiny oQ model only)
+- **Threshold mode** `OLLAMA_INKLING_EXPERT_MODE=threshold` (or `PARAMETER expert_mode threshold`): the exact path
+  (true top-k, per-layer sync, LRU refill, segments), but per token row a chosen expert that is not resident is read
+  only if `OLLAMA_INKLING_THRESHOLD_RULE` says so, else its route is dropped (weight 0, slot 0, as fast `drop`). Weights
+  are the model's normalized top-k weights (softmax over the chosen experts, before route_scale; sum 1).
+  `weight`: fetch iff w >= tau; `mass`: fetch heaviest missing first until resident+fetched mass >= 1-tau;
+  `rank`: fetch iff rank < r. `OLLAMA_INKLING_THRESHOLD` = tau or r (default `weight` 0.05, a placeholder);
+  `OLLAMA_INKLING_THRESHOLD_RENORM=1` rescales kept weights as drop-renorm. A visit reads the union of its rows' kept
+  experts. Applies to every forward (prefill too). Tests: tau 0 / r >= k is bit identical to the resident model
+  (decode, short and grouped/segmented prefill); tau 1 / r 0 is bit identical to fast drop (and drop-renorm) without
+  promotions. Stats: `loads_per_token` (fetched), `dropped_per_token`, `dropped_mass_per_token` (sum over 48 visits).
+- **Route trace** `OLLAMA_INKLING_ROUTE_TRACE=<path>`: binary, one 60-byte record per (token row, MoE visit); format in
+  `route_trace.go` (header 32 + 4*layers bytes incl. per-layer expert bytes). True top-k heaviest first, normalized
+  weights, resident and kept bits, seq/pos/forward. Appends to an existing file of the same model; flushed every
+  forward. Forces a CPU read per visit where none happens otherwise (fully resident layers, fast mode).
+- **`runs/trace_tools.py`** (stdlib): `summary`, `concentration`, `locality`, `loop`, `crosslayer`, `skew`, `all`,
+  `simulate` (replay against a resident set: plan.json / ids / hot set by mass from `--calib`; policies exact, drop,
+  weight:, mass:, rank:; refill lru (runner) / lfu / static; budgets via the runner's allocateSlots), `plan` (greedy
+  mass-per-byte slots, pinned + warm). The replay reproduces the runner's loads, drops, dropped mass and hit rate exactly
+  on tiny decode traces (test `TestRouteTraceToolsReplay`); it assumes routing does not change under the policy.
+- **`cmd/inkling-kld`** (`go build -o runs/inkling-kld ./cmd/inkling-kld`, run from the repo root): loads via
+  model.Open / model.New / `model.LoadManifestTensors` (moved from the runner, same code) / LoadWeights; RAM gate
+  (hw.memsize - vm_stat wired/anonymous/compressor >= weights + budget + KV + scratch 0.8 GB + margin 2.5 GB; refuses
+  at pressure >= warning) and a watchdog exiting at pressure 4. Teacher-forced decode steps, exact reference first
+  (top-256 float32 log-probs + tail per position, 2 KB/position; `-topk 0` = full vocabulary), reused when tokens and
+  settings match; each policy starts from the load-time slots (`SetExpertPolicy` resets banks and counters).
+  Output: `<out>/results.jsonl` + table. KLD = KL(exact || policy) over top-256 + one tail bucket (a lower bound,
+  exact when the tail is tiny; `ref_tail_mass_mean` reports it).

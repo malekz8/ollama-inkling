@@ -711,8 +711,8 @@ type Options struct {
 	Stop             []string `json:"stop,omitempty"`
 
 	// ExpertMode selects how the Inkling-2 MLX model routes tokens when its
-	// SSD expert cache holds only part of the experts: "fast" (default) or
-	// "exact". It is read from the model's Modelfile parameters when the model
+	// SSD expert cache holds only part of the experts: "fast" (default),
+	// "exact" or "threshold". It is read from the model's Modelfile parameters when the model
 	// loads; a per-request value has no effect.
 	ExpertMode string `json:"expert_mode,omitempty"`
 }
