@@ -165,3 +165,83 @@ RAM gate allowed only ~3.3 GB (5.8 GB reclaimable with other apps open), so the 
 - Tiny-model benchmark (`INKLING_PREFETCH_BENCH=1 go test -run TestPrefetchLatency -v`, 2 ms per read, 3 slots, cooc
   warmed on the same prompt): exact 72.9 ms/token off -> 26.1 both:3, 19.5 both:4:2; read wait 16.8 -> 4.3 / 2.5 ms/token.
   Real-weights numbers are still to be measured.
+
+## Tiered KV, phase 1 (2026-11-21, uncommitted, tiny-model tests only)
+**How the stock KV works for the global layers (investigation).**
+- `NewCaches` gives every plan visit 5 caches: attention, K-conv, V-conv (RecurrentCache, the short convs' tails),
+  attention-output conv, FFN-output conv. Local visits use `OrderedWindowKVCache(1024)`, global visits `KVCache`. Each
+  visit has its own caches, so the 3 loop passes of layers 11 and 17 never share KV (8 global caches per request).
+- K/V are written after the short convs, the qk L2 clip (keys) and the RMSNorm (values), as bf16 `[1, 8, L, 128]`;
+  `KVCache` appends with `SliceUpdate` into a buffer grown in 256-token steps; history = buffer slice `[0, offset)`.
+  The token index in the history is its absolute position (`SeqOffsets` start at 0).
+- Scores: `relativeSDPA` -> `relativeCachedSDPA`. Prefill (>8 queries) and long decode try the custom Metal kernels
+  (`mlx.RelativePositionAttention`: bias from the relative table read per key, per-query sink as a zero-value sink);
+  these need M5 Pro/Max/Ultra (or M2/M3 Ultra, M4 Pro). **On the base M5 both return nil**, so attention is the fallback:
+  K/V widened to fp32, a dense bias `[1, 24, Q, keys]` fp32 (`relativeBiasGraph`, relative logits minus sink, causal
+  mask) and MLX fast SDPA with a zero sink. Log scaling (tau) and the clips act on q/k/r before the cache, from
+  `SeqOffsets`. Consequence (stock, not tiering): a 2048-token prefill chunk at 32K context builds 24 x 2048 x 32K x 4 B
+  = 6.4 GB per bias tensor on this Mac; long-context serving needs smaller prefill chunks here.
+- Rollback paths: speculation (`commitSpeculation`: `Restore(nil, target)` else the per-token scheduled snapshot, panics
+  if both fail), MTP draft caches (own `KVCache`s, untouched), prefix cache (`switchToPath`: live rewind
+  `Restore(nil)`, else `Free`; page-in from trie snapshots; `alignCaches` to the minimum offset), snapshots scheduled
+  during prefill (`PrepareSnapshots`) and taken lazily from the live buffer, `Merge`/`Split` of trie edges,
+  `EstimateMemory` / `CopyBytes` / `CanMergeWithoutCopy` type switches, `cache.Batch` for parallel rows.
+
+**Representation chosen: (a) dequantize per step.** Old tokens are kept as MLX affine quantized K and V (groups of 64
+along head_dim, 8/4/3 bits, bf16 scales and biases); each forward dequantizes every quantized run to bf16 and joins
+them with the bf16 tail, then the unchanged attention code runs on that history. With no quantized run the history
+is the bf16 buffer itself, laid out like `KVCache`'s, so all-bf16 tiers are bit-identical (test), and in tiered runs the
+relative logits, sinks, log scaling and clips are computed by exactly the same kernels; KLD measures only the
+quantization. (b) quantized matmuls would need a hand-written joint softmax with relative bias and sinks (different
+rounding from the stock kernels even at bf16, so not bit-identical), GQA reshapes, and is a later speed step.
+Cost of (a) per decode token at 32K (8 global visits): read ~42 MB of packed K/V per visit and write a 128 MB bf16
+history (plus a join copy), vs reading 128 MB for bf16; on this Mac the fallback then widens it to fp32 anyway (stock).
+Rough estimate +2-3 GB of memory traffic per token (~15-25 ms at ~120 GB/s), not measured. Transient scratch: one
+visit's bf16 history + fp32 copy (~0.4 GB at 32K).
+
+**Code.** `mlxrunner/cache/tiered.go` (`TieredKVCache`, `TierConfig`), `mlxrunner/model/inkling2/kv_tiers.go` (env,
+`SetKVTiers`, per-tier usage + INFO log every 4096 tokens), `NewCaches` uses it for global visits when enabled.
+- Env: `OLLAMA_INKLING_KV=tiered` (default bf16), `_KV_RECENT` 256, `_KV_Q8` 4096, `_KV_Q4` 12288, `_KV_FLOOR` 4 (3 or 2
+  allowed), `_KV_BLOCK` 64, `_KV_GROUP` 64. Tier of a block = by the age of its newest token (offset - blockEnd):
+  < recent bf16, < q8 8-bit, < q4 4-bit, else floor.
+- Demotion is lazy, at the start of each `Update` (before the append): the forward's own tokens are bf16 for that
+  forward, older ones move down in whole blocks. A prefill chunk is tiered by age at the next forward (its old tokens
+  go straight from bf16 to their tier, quantized once). Within a chunk, the chunk's own keys are bf16.
+- Source of each demotion: from bf16 when the token is still bf16 (quantized once into its tier); else from the
+  dequantized higher tier (q8 -> q4 -> floor). Requantizing adds the higher tier's rounding: worst case about
+  s4/2 + s8/2 ~ 1.07x the direct q4 error, and for floor 3 from q4 up to s3/2 + s4/2 ~ 1.5x the direct q3 error
+  (s_b = group range / (2^b - 1)). Keeping a bf16 or q8 copy to avoid this would cost the memory tiering saves.
+- Runs of equal precision are joined (one dequantize per tier per forward); the bf16 tail buffer is compacted after
+  each demotion.
+- Rollback: `Restore(nil, t)` always succeeds. At or after the start of the last `Update` (rejected drafts) the state is
+  exactly that of a run that stopped at t (test, model level, via `commitSpeculation`'s logic). Deeper rewinds
+  (prefix reuse across turns) cut the quantized runs; tokens never return to a higher precision (monotone), so they can
+  differ from a fresh run by tier timing only (test: within quantization tolerance).
+- **Disabled / limits:** snapshots are not supported: `Snapshot`/`TakeSnapshots` return nil (one entry per scheduled
+  offset), `Restore` with a snapshot fails, `Merge`/`Split` return nil, `CanMergeWithoutCopy` true. So the prefix cache
+  can reuse the live cache of the same slot (multi-turn) but cannot page a branch back in from the trie or share a
+  prefix with another slot for these caches: it recomputes from the common ancestor. Speculation works (live rewind).
+  MTP draft caches stay bf16 (and the oQ manifest has no draft tensors). Local windows stay bf16.
+- Memory: `EstimateMemory` knows the tiers (live tiered bytes + a spare bf16 tail); `cmd/inkling-kld` gate uses
+  `KVBytesFor` (tier-aware) plus attention scratch. The expert cache has no automatic RAM estimate (its budget is set
+  explicitly), so nothing to change there. At 32K the global KV is 1.07 GB bf16 vs 0.35 GB tiered (floor 4) / 0.31 GB
+  (floor 3); the 40 local visits add 0.17 GB either way.
+- Tests (tiny model, global head_dim 32, group 32, tiers 16/64/128, block 8, all experts routed so logits move
+  smoothly): `go test ./mlxrunner/cache -run Tiered` (bit-identical to KVCache at all-bf16 tiers incl. rewinds;
+  streamed tier sizes = `TierCounts`; per-tier error bounds; draft rewinds == fresh run; deep rewinds; nil snapshots;
+  batched rows) and `go test ./mlxrunner/model/inkling2 -run 'TieredKV|KLDTieredKV|LoadKVTiers'` (all-bf16 tiers
+  bit-identical logits through chunked prefill + short blocks + decode; q8 1.1% / q4 2.2% / q3 3.1% max |dlogit| of
+  max |logit| vs bf16, where bf16 itself moves ~1% from prefill chunking alone on this tiny model; the 5 global caches,
+  loop passes included, each hold the expected tiers; speculation rollback bit-identical to a fresh run; prefix reuse
+  within tolerance; KLD engine with tiered KV, score islands, buckets, tier report; greedy generation).
+
+**KLD tool (long context).** `-kv bf16,tiered` (each policy once per KV setting; reference always bf16 KV),
+`-kv-recent/-kv-q8/-kv-q4/-kv-floor/-kv-block/-kv-group`, `-score-last M` (+ `-score-at 4096,12288`: islands of M decode
+steps ending at those offsets and at the window end, chunked unscored prefill between them), `-prefill-chunk` (0 = auto:
+largest power of two <= 2048 whose dense attention buffers, ~3 x 24 heads x chunk x keys x 4 B, fit
+`-chunk-scratch-mb`, default 512), `-buckets 4096,12288` (per-bucket KLD, top-1, dNLL, perplexity change). Results add
+`kv`, `ppl_change` (exp(dNLL) - 1), `buckets`, `kv_tiers` / `kv_mb` (global KV per precision at the largest window).
+`-generate segments.json` = greedy generation through the engine (no server) for `runs/needle.py`.
+`runs/build_long_text.py` -> `runs/long_text.txt` (docs/ markdown + Go sources with file headers, 100K chars, ~30-33K
+tokens). `runs/needle.py`: 5 synthetic 7-digit vault codes at depths 0.05-0.95, questions at the end, answers kept in
+context, recall per needle, bf16 then tiered per floor (`--self-test` checks the script without a model).

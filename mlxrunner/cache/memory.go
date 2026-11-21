@@ -24,6 +24,9 @@ func EstimateMemory(c Cache, tokens, checkpoints int) (int64, bool) {
 	}
 	var count int64
 	switch c := c.(type) {
+	case *TieredKVCache:
+		// Tier sizes follow from the token count; snapshots are not kept.
+		return c.estimateBytes(tokens), true
 	case *KVCache:
 		bytes /= int64(c.Offset())
 		// Full-attention snapshots share the live prefix until it is copied.

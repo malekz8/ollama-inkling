@@ -16,6 +16,19 @@
 //	go build -o runs/inkling-kld ./cmd/inkling-kld
 //
 // and run it from the repository (the MLX library is found via ./build).
+//
+// Long context and tiered KV: -kv bf16,tiered runs every policy once per KV
+// setting of the global layers (the reference always uses bf16 KV); the
+// -kv-* flags set the tiers (else OLLAMA_INKLING_KV_*). -score-last M scores
+// only the last M positions of each -ctx window after a chunked, unscored
+// prefill of the rest (-prefill-chunk, auto by default). -buckets gives the
+// position buckets of the per-bucket KLD / NLL report.
+//
+// -generate FILE runs greedy generation instead (needle tests, runs/needle.py):
+// FILE is JSON {"segments": ["context", "question 1", ...]}; the context is
+// prefilled, then after each question the model answers greedily up to a
+// newline or -max-new tokens, once per -kv setting. Results go to
+// <out>/generate.jsonl.
 package main
 
 import (
@@ -41,6 +54,11 @@ type options struct {
 	ctx, prefill, topK, maxTokens, prefetchDepth         int
 	budgetMB, marginGB, scratchMB, prefetchMB            float64
 	dryRun                                               bool
+
+	kv, buckets, generate, scoreAt                  string
+	kvRecent, kvQ8, kvQ4, kvFloor, kvBlock, kvGroup int
+	scoreLast, prefillChunk, maxNew                 int
+	chunkScratchMB                                  float64
 }
 
 func main() {
@@ -66,6 +84,20 @@ func main() {
 	flag.StringVar(&o.prefetchCooc, "prefetch-cooc", "", "co-occurrence warm start from trace_tools.py cooc (sets OLLAMA_INKLING_PREFETCH_COOC)")
 	flag.Float64Var(&o.prefetchMB, "prefetch-mb", 0, "staging pool MB (sets OLLAMA_INKLING_PREFETCH_MB; default 128); the RAM gate counts it")
 	flag.BoolVar(&o.dryRun, "dry-run", false, "check the RAM gate and the inputs, do not load the model")
+	flag.StringVar(&o.kv, "kv", "", "comma-separated KV settings of the global layers, each policy runs once per setting: bf16, tiered (default: OLLAMA_INKLING_KV, else bf16); the reference always uses bf16")
+	flag.IntVar(&o.kvRecent, "kv-recent", -1, "tiered: newest tokens kept bf16 (OLLAMA_INKLING_KV_RECENT, default 256)")
+	flag.IntVar(&o.kvQ8, "kv-q8", -1, "tiered: 8-bit up to this age (OLLAMA_INKLING_KV_Q8, default 4096)")
+	flag.IntVar(&o.kvQ4, "kv-q4", -1, "tiered: 4-bit up to this age (OLLAMA_INKLING_KV_Q4, default 12288)")
+	flag.IntVar(&o.kvFloor, "kv-floor", -1, "tiered: bits of older tokens, 4 or 3 (OLLAMA_INKLING_KV_FLOOR, default 4)")
+	flag.IntVar(&o.kvBlock, "kv-block", -1, "tiered: demotion block in tokens (OLLAMA_INKLING_KV_BLOCK, default 64)")
+	flag.IntVar(&o.kvGroup, "kv-group", -1, "tiered: quantization group along head_dim (OLLAMA_INKLING_KV_GROUP, default 64)")
+	flag.IntVar(&o.scoreLast, "score-last", 0, "score only the last M positions of each window; the rest is prefilled in chunks, unscored")
+	flag.StringVar(&o.scoreAt, "score-at", "", "with -score-last: also score the M positions ending at each of these window offsets, e.g. 4096,12288 (islands of decode steps between chunked prefills)")
+	flag.IntVar(&o.prefillChunk, "prefill-chunk", 0, "prefill forward width (0: auto, largest power of two <= 2048 whose dense attention buffers fit -chunk-scratch-mb)")
+	flag.Float64Var(&o.chunkScratchMB, "chunk-scratch-mb", 512, "auto prefill chunk: attention scratch budget in MB (also counted by the RAM gate)")
+	flag.StringVar(&o.buckets, "buckets", "4096,12288", "position bucket boundaries for the per-bucket report")
+	flag.StringVar(&o.generate, "generate", "", "greedy generation mode: JSON file {\"segments\": [context, question...]} (see runs/needle.py)")
+	flag.IntVar(&o.maxNew, "max-new", 24, "generation mode: tokens per answer at most")
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	if err := run(o); err != nil {
@@ -90,8 +122,16 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	if (o.text == "") == (o.tokens == "") {
-		return fmt.Errorf("give exactly one of -text and -tokens")
+	if o.generate == "" && (o.text == "") == (o.tokens == "") {
+		return fmt.Errorf("give exactly one of -text and -tokens (or -generate)")
+	}
+	kvs, err := parseKV(o)
+	if err != nil {
+		return err
+	}
+	if len(policies) == 0 && (o.kv != "" || o.generate != "") {
+		exact, _ := inkling2.ParseExpertPolicy("exact")
+		policies = []inkling2.ExpertPolicy{exact}
 	}
 	if err := os.MkdirAll(o.out, 0o755); err != nil {
 		return err
@@ -136,7 +176,12 @@ func run(o options) error {
 		return err
 	}
 	defer worker.Stop(context.Background(), mlx.ClearCache)
-	return worker.Do(context.Background(), func() error { return evaluate(o, policies, prefetch) })
+	return worker.Do(context.Background(), func() error {
+		if o.generate != "" {
+			return generate(o, kvs)
+		}
+		return evaluate(o, policies, prefetch, kvs)
+	})
 }
 
 // parsePrefetch expands -prefetch over -prefetch-n: "off" runs once, a
@@ -174,7 +219,7 @@ func parsePrefetch(o options) ([]inkling2.PrefetchSetting, error) {
 	return out, nil
 }
 
-func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.PrefetchSetting) error {
+func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.PrefetchSetting, kvs []inkling2.KVSetting) error {
 	tf, err := inkling2.OpenTeacherForced(o.model)
 	if err != nil {
 		return err
@@ -209,16 +254,28 @@ func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.P
 	}
 
 	ctx := min(o.ctx, maxLen(docs))
-	g := gate{
-		fixed: tf.FixedBytes(), budget: tf.BudgetBytes(), kv: tf.KVBytes(ctx),
-		scratch: int64(o.scratchMB * 1e6), margin: int64(o.marginGB * 1e9),
+	// The reference always runs with bf16 KV.
+	g, err := ramGate(o, tf, ctx, append([]inkling2.KVSetting{{}}, kvs...))
+	if err != nil {
+		return err
 	}
-	if g.reclaimable, err = reclaimableBytes(); err != nil {
-		return fmt.Errorf("RAM gate: %w", err)
+	opts := inkling2.TeacherForcedOptions{
+		Docs: docs, Context: o.ctx, Prefill: o.prefill, TopK: o.topK, RefPath: o.ref, Policies: policies, Prefetch: prefetch, Progress: os.Stderr,
+		KV: kvs, ScoreLast: o.scoreLast, PrefillChunk: o.prefillChunk, ChunkScratchBytes: int64(o.chunkScratchMB * (1 << 20)),
 	}
-	fmt.Fprintf(os.Stderr, "RAM gate: need %.2f GB (weights %.2f + experts %.2f + KV %.2f + scratch %.2f + margin %.2f), reclaimable %.2f GB\n",
-		gb(g.need()), gb(g.fixed), gb(g.budget), gb(g.kv), gb(g.scratch), gb(g.margin), gb(g.reclaimable))
-	fmt.Fprintf(os.Stderr, "input: %d documents, %d tokens, context %d, prefill %d, %d policies x %d prefetch settings after the reference\n", len(docs), total, o.ctx, o.prefill, len(policies), max(1, len(prefetch)))
+	if opts.Buckets, err = parseInts(o.buckets); err != nil {
+		return fmt.Errorf("-buckets: %w", err)
+	}
+	if opts.ScoreAt, err = parseInts(o.scoreAt); err != nil {
+		return fmt.Errorf("-score-at: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "input: %d documents, %d tokens, context %d, prefill %d, score last %d, %d policies x %d prefetch settings x %d KV settings after the reference\n",
+		len(docs), total, o.ctx, o.prefill, o.scoreLast, len(policies), max(1, len(prefetch)), max(1, len(kvs)))
+	if o.scoreLast > 0 {
+		n := max(0, ctx-o.scoreLast)
+		plan := opts.PrefillPlan(n, tf.Heads())
+		fmt.Fprintf(os.Stderr, "prefill of a full window: %d tokens in %d chunks (ends %v); %d scored positions in all\n", n, len(plan), plan, opts.Positions())
+	}
 	if !g.ok() {
 		return fmt.Errorf("RAM gate refused: %.2f GB reclaimable < %.2f GB needed; quit other apps or lower -budget-mb", gb(g.reclaimable), gb(g.need()))
 	}
@@ -243,16 +300,14 @@ func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.P
 	input := o.text + o.tokens
 	stamp := time.Now().UTC().Format(time.RFC3339)
 	var results []inkling2.PolicyResult
-	err = tf.Run(inkling2.TeacherForcedOptions{
-		Docs: docs, Context: o.ctx, Prefill: o.prefill, TopK: o.topK, RefPath: o.ref, Policies: policies, Prefetch: prefetch, Progress: os.Stderr,
-	}, func(r inkling2.PolicyResult) error {
+	err = tf.Run(opts, func(r inkling2.PolicyResult) error {
 		results = append(results, r)
 		line := map[string]any{"time": stamp, "model": o.model, "input": input, "ctx": o.ctx, "prefill": o.prefill, "plan": o.plan}
 		data, _ := json.Marshal(r)
 		json.Unmarshal(data, &line)
 		data, _ = json.Marshal(line)
-		fmt.Fprintf(os.Stderr, "%s prefetch %s: kld mean %.4g p95 %.4g, top-1 %.3f, %.1f fetched/token, %.0f ms/token (read wait %.1f), %.1f prefetch reads, %.1f staged hits, %.1f wasted per token\n",
-			r.Policy, r.Prefetch, r.KLDMean, r.KLDP95, r.Top1Agree, r.Fetched, r.MsPerToken, r.ReadWaitMs, r.PrefetchReads, r.StagedHits+r.InflightHits+r.Takeovers, r.WastedReads)
+		fmt.Fprintf(os.Stderr, "%s prefetch %s kv %s: kld mean %.4g p95 %.4g, top-1 %.3f, dNLL %+.4f (ppl %+.2f%%), %.1f fetched/token, %.0f ms/token (read wait %.1f), %.1f prefetch reads, %.1f staged hits, %.1f wasted per token, KV %.1f MB\n",
+			r.Policy, r.Prefetch, r.KV, r.KLDMean, r.KLDP95, r.Top1Agree, r.NLLDelta, 100*r.PPLChange, r.Fetched, r.MsPerToken, r.ReadWaitMs, r.PrefetchReads, r.StagedHits+r.InflightHits+r.Takeovers, r.WastedReads, r.KVMB)
 		_, err := f.Write(append(data, '\n'))
 		return err
 	})
@@ -301,6 +356,176 @@ func printSummary(results []inkling2.PolicyResult) {
 	fmt.Println("wait/t: ms waited for expert bytes; pfrd/t: prefetch reads; hit/t: misses served by prefetch; waste/t: prefetch reads unused; recall: share of read misses predicted (-1: none)")
 	r := results[0]
 	fmt.Printf("%d positions, reference top-%d (mean tail mass %.2g), budget %.0f MB (%d slots)\n", r.Positions, r.RefTopK, r.RefTailMass, r.BudgetMB, r.Slots)
+
+	fmt.Printf("\n%-28s %-44s %-13s %9s %9s %7s %9s %8s\n", "policy", "kv", "positions", "n", "kld_mean", "top1", "dNLL", "ppl")
+	for _, r := range results {
+		name := r.Policy
+		if r.Reference {
+			name += " (reference)"
+		}
+		for _, b := range r.Buckets {
+			span := fmt.Sprintf("%d-", b.From)
+			if b.To >= 0 {
+				span += fmt.Sprint(b.To)
+			}
+			fmt.Printf("%-28s %-44s %-13s %9d %9.4g %7.4f %+9.4f %+7.2f%%\n", name, r.KV, span, b.Positions, b.KLDMean, b.Top1Agree, b.NLLDelta, 100*b.PPLChange)
+		}
+		var tiers []string
+		for _, t := range r.KVTiers {
+			tiers = append(tiers, fmt.Sprintf("%s %.1f MB (%d tok)", bitsName(t.Bits), t.MB, t.Tokens))
+		}
+		fmt.Printf("%-28s %-44s KV of the global layers at the largest window: %.1f MB: %s\n", name, r.KV, r.KVMB, strings.Join(tiers, ", "))
+	}
+}
+
+func bitsName(bits int) string {
+	if bits >= 16 {
+		return "bf16"
+	}
+	return fmt.Sprintf("q%d", bits)
+}
+
+func parseInts(s string) ([]int, error) {
+	var out []int
+	for _, f := range strings.Split(s, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		n, err := strconv.Atoi(f)
+		if err != nil || n < 0 || (len(out) > 0 && n <= out[len(out)-1]) {
+			return nil, fmt.Errorf("%q: want ascending non-negative integers", s)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// parseKV expands -kv with the tier flags over OLLAMA_INKLING_KV_*.
+func parseKV(o options) ([]inkling2.KVSetting, error) {
+	base, err := inkling2.KVTiersFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range []struct {
+		v   int
+		dst *int
+	}{{o.kvRecent, &base.Recent}, {o.kvQ8, &base.Q8}, {o.kvQ4, &base.Q4}, {o.kvFloor, &base.FloorBits}, {o.kvBlock, &base.Block}, {o.kvGroup, &base.GroupSize}} {
+		if f.v >= 0 {
+			*f.dst = f.v
+		}
+	}
+	spec := o.kv
+	if spec == "" && o.generate != "" {
+		spec = "bf16,tiered"
+	}
+	var out []inkling2.KVSetting
+	for _, f := range strings.Split(spec, ",") {
+		if strings.TrimSpace(f) == "" {
+			continue
+		}
+		s, err := inkling2.ParseKVSetting(f, base)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+// ramGate prints the KV sizes and checks the gate for the largest of the
+// KV settings at ctx tokens.
+func ramGate(o options, tf *inkling2.TeacherForced, ctx int, kvs []inkling2.KVSetting) (gate, error) {
+	g := gate{fixed: tf.FixedBytes(), budget: tf.BudgetBytes(), margin: int64(o.marginGB * 1e9)}
+	for _, s := range kvs {
+		kv := tf.KVBytesFor(ctx, s)
+		fmt.Fprintf(os.Stderr, "KV at %d tokens, %s: %.3f GB (global layers %d visits, local windows, conv states)\n", ctx, s, gb(kv), tf.GlobalVisits())
+		g.kv = max(g.kv, kv)
+	}
+	chunkScratch := int64(o.chunkScratchMB * (1 << 20))
+	g.scratch = int64(o.scratchMB*1e6) + tf.AttentionScratchBytes(ctx, chunkScratch)
+	var err error
+	if g.reclaimable, err = reclaimableBytes(); err != nil {
+		return g, fmt.Errorf("RAM gate: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "RAM gate: need %.2f GB (weights %.2f + experts %.2f + KV %.2f + scratch %.2f incl. attention %.2f + margin %.2f), reclaimable %.2f GB\n",
+		gb(g.need()), gb(g.fixed), gb(g.budget), gb(g.kv), gb(g.scratch), gb(tf.AttentionScratchBytes(ctx, chunkScratch)), gb(g.margin), gb(g.reclaimable))
+	return g, nil
+}
+
+// generate runs the -generate segments once per KV setting.
+func generate(o options, kvs []inkling2.KVSetting) error {
+	data, err := os.ReadFile(o.generate)
+	if err != nil {
+		return err
+	}
+	var in struct {
+		Segments []string `json:"segments"`
+	}
+	if err := json.Unmarshal(data, &in); err != nil {
+		return fmt.Errorf("%s: %w", o.generate, err)
+	}
+	tf, err := inkling2.OpenTeacherForced(o.model)
+	if err != nil {
+		return err
+	}
+	defer tf.Close()
+	var segments [][]int32
+	total := 0
+	for i, seg := range in.Segments {
+		ids := tf.Tokenizer().Encode(seg, i == 0)
+		segments = append(segments, ids)
+		total += len(ids)
+	}
+	if len(segments) < 2 {
+		return fmt.Errorf("%s: want a context and at least one question", o.generate)
+	}
+	g, err := ramGate(o, tf, total+o.maxNew*(len(segments)-1), kvs)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "generate: context %d tokens, %d questions, %d tokens in all, %d KV settings\n", len(segments[0]), len(segments)-1, total, len(kvs))
+	if !g.ok() {
+		return fmt.Errorf("RAM gate refused: %.2f GB reclaimable < %.2f GB needed; quit other apps or lower -budget-mb", gb(g.reclaimable), gb(g.need()))
+	}
+	if o.dryRun {
+		fmt.Fprintln(os.Stderr, "dry run: gate passed, not loading")
+		return nil
+	}
+	stop := watchdog(time.Second / 2)
+	defer stop()
+	start := time.Now()
+	if err := tf.Load(); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "loaded in %.1f s (MLX active %.2f GB)\n", time.Since(start).Seconds(), gb(int64(mlx.ActiveMemory())))
+	f, err := os.OpenFile(filepath.Join(o.out, "generate.jsonl"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for _, kv := range kvs {
+		wall := time.Now()
+		mlx.ResetPeakMemory()
+		res, usage, err := tf.Generate(inkling2.GenerateOptions{
+			Segments: segments, MaxTokens: o.maxNew, KV: kv, PrefillChunk: o.prefillChunk, ChunkScratchBytes: int64(o.chunkScratchMB * (1 << 20)),
+			Progress: func(format string, args ...any) {
+				fmt.Fprintf(os.Stderr, "  [%s] "+format+"\n", append([]any{kv}, args...)...)
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("generate %s: %w", kv, err)
+		}
+		line, _ := json.Marshal(map[string]any{
+			"time": time.Now().UTC().Format(time.RFC3339), "model": o.model, "input": o.generate, "kv": kv.String(),
+			"answers": res, "kv_tiers": usage, "wall_s": time.Since(wall).Seconds(), "mlx_peak_mb": float64(mlx.PeakMemory()) / 1e6,
+		})
+		if _, err := f.Write(append(line, '\n')); err != nil {
+			return err
+		}
+		fmt.Println(string(line))
+	}
+	return nil
 }
 
 func gb(b int64) float64 { return float64(b) / 1e9 }

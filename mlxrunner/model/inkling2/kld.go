@@ -106,6 +106,8 @@ type TeacherForced struct {
 	m       *targetModel
 	weights *mlx.Scope
 	closed  bool
+	// lastKV is the largest window's global KV usage of the last sweep.
+	lastKV kvUsage
 }
 
 // OpenTeacherForced reads a model's manifest and config the way the runner
@@ -238,6 +240,22 @@ type TeacherForcedOptions struct {
 	Prefetch []PrefetchSetting
 	// Progress, if set, receives a line per finished window.
 	Progress io.Writer
+
+	// ScoreLast > 0 scores only the last ScoreLast positions of each
+	// window, and of each ScoreAt offset (window-relative ends, ascending):
+	// the rest (at least Prefill) is prefilled unscored in chunks.
+	ScoreLast int
+	ScoreAt   []int
+	// PrefillChunk is the prefill forward width (0: auto, see
+	// prefillChunk, bounded by ChunkScratchBytes).
+	PrefillChunk      int
+	ChunkScratchBytes int64
+	// KV runs every policy once per setting (empty: the loaded setting).
+	// The reference always runs with bf16 KV.
+	KV []KVSetting
+	// Buckets are ascending position boundaries for per-bucket results
+	// (positions within their window).
+	Buckets []int
 }
 
 // PolicyResult summarizes one policy against the exact reference. KLD is
@@ -248,6 +266,7 @@ type TeacherForcedOptions struct {
 // normalized routing weight (each visit's top-k weights sum to 1).
 type PolicyResult struct {
 	Policy        string  `json:"policy"`
+	KV            string  `json:"kv"`
 	BudgetMB      float64 `json:"budget_mb"`
 	Slots         int     `json:"slots"`
 	Positions     int     `json:"positions"`
@@ -294,6 +313,14 @@ type PolicyResult struct {
 	RecallCoocMass     float64 `json:"recall_cooc_mass"`
 	RecallPrefetch     float64 `json:"recall_prefetch"`
 	RecallPrefetchMass float64 `json:"recall_prefetch_mass"`
+
+	// PPLChange is exp(NLLDelta) - 1, the relative perplexity change.
+	PPLChange float64        `json:"ppl_change"`
+	Buckets   []BucketResult `json:"buckets,omitempty"`
+	// KVTiers is the global layers' KV per precision at the end of the
+	// largest window.
+	KVTiers []KVTierResult `json:"kv_tiers,omitempty"`
+	KVMB    float64        `json:"kv_mb"`
 }
 
 // nanNull keeps NaN (no data) out of JSON.
@@ -333,6 +360,15 @@ func (o TeacherForcedOptions) hash(vocab int) uint64 {
 		binary.Write(h, binary.LittleEndian, doc)
 	}
 	binary.Write(h, binary.LittleEndian, [4]int32{int32(o.Context), int32(o.Prefill), int32(o.TopK), int32(vocab)})
+	// Chunking changes prefill numerics; older references (one prefill
+	// forward up to 2048 tokens, everything scored) keep their hash.
+	if o.ScoreLast > 0 || o.maxPrefill() > 2048 || o.PrefillChunk > 0 {
+		binary.Write(h, binary.LittleEndian, [2]int64{int64(o.ScoreLast), int64(o.PrefillChunk)})
+		binary.Write(h, binary.LittleEndian, o.ChunkScratchBytes)
+		for _, a := range o.ScoreAt {
+			binary.Write(h, binary.LittleEndian, int64(a))
+		}
+	}
 	return h.Sum64()
 }
 
@@ -351,10 +387,47 @@ func (o TeacherForcedOptions) windows() []window {
 	return ws
 }
 
+// scored returns the decode-step ranges [from, to) of a window, ascending
+// and disjoint; everything before and between them is prefilled unscored.
+// Without ScoreLast it is [Prefill, len). With it, ScoreLast positions end
+// at each ScoreAt offset below the window's length and at its end.
+func (o TeacherForcedOptions) scored(w window) [][2]int {
+	n := len(w.ids)
+	if o.ScoreLast <= 0 {
+		return [][2]int{{o.Prefill, n}}
+	}
+	var out [][2]int
+	for _, end := range append(slices.Clone(o.ScoreAt), n) {
+		end = min(end, n)
+		from := max(o.Prefill, end-o.ScoreLast)
+		if from >= end {
+			continue
+		}
+		if k := len(out); k > 0 && from <= out[k-1][1] {
+			out[k-1][1] = max(out[k-1][1], end)
+			continue
+		}
+		out = append(out, [2]int{from, end})
+	}
+	return out
+}
+
+func (o TeacherForcedOptions) maxPrefill() int {
+	n := 0
+	for _, w := range o.windows() {
+		if r := o.scored(w); len(r) > 0 {
+			n = max(n, r[len(r)-1][0])
+		}
+	}
+	return n
+}
+
 func (o TeacherForcedOptions) positions() int {
 	n := 0
 	for _, w := range o.windows() {
-		n += len(w.ids) - o.Prefill
+		for _, r := range o.scored(w) {
+			n += r[1] - r[0]
+		}
 	}
 	return n
 }
@@ -377,11 +450,14 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 		return errors.New("no positions to score: the documents are shorter than the prefill")
 	}
 
+	loadedKV := t.m.kvTiers
+	defer func() { t.m.kvTiers = loadedKV }()
 	if !refMatches(o.RefPath, header) {
 		loaded := PrefetchSetting{cfg: t.m.experts.pf.cfg}
 		if err := t.m.SetExpertPrefetch(PrefetchSetting{cfg: prefetchConfig{Predictor: prefetchOff}}); err != nil {
 			return err
 		}
+		t.m.kvTiers = nil
 		res, err := t.runReference(o, header)
 		if err == nil {
 			err = t.m.SetExpertPrefetch(loaded)
@@ -397,17 +473,26 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 	if len(settings) == 0 {
 		settings = []PrefetchSetting{{cfg: t.m.experts.pf.cfg}}
 	}
+	kvs := o.KV
+	if len(kvs) == 0 {
+		kvs = []KVSetting{{Tiers: loadedKV}}
+	}
 	for _, p := range o.Policies {
 		for _, pf := range settings {
-			if err := t.m.SetExpertPrefetch(pf); err != nil {
-				return err
-			}
-			res, err := t.runPolicy(o, header, p)
-			if err != nil {
-				return fmt.Errorf("policy %s prefetch %s: %w", p, pf, err)
-			}
-			if err := emit(res); err != nil {
-				return err
+			for _, kv := range kvs {
+				if err := t.m.SetExpertPrefetch(pf); err != nil {
+					return err
+				}
+				if err := t.m.SetKVTiers(kv.Tiers); err != nil {
+					return err
+				}
+				res, err := t.runPolicy(o, header, p)
+				if err != nil {
+					return fmt.Errorf("policy %s prefetch %s kv %s: %w", p, pf, kv, err)
+				}
+				if err := emit(res); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -442,9 +527,13 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 	var elapsed time.Duration
 	var total ExpertCacheStats
 	var err error
+	t.lastKV = nil
+	keep := mlx.NewScope()
+	defer keep.Close()
 	for wi, w := range o.windows() {
 		states := t.m.NewCaches()
 		layers := cache.Layers(states)
+		ranges := o.scored(w)
 		forward := func(from, to int) *mlx.Array {
 			b := &batch.Batch{
 				InputIDs:   mlx.FromValues(w.ids[from:to], 1, to-from),
@@ -453,28 +542,44 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 			hidden, _ := t.m.Forward(b, layers)
 			return hidden
 		}
-		if o.Prefill > 0 {
-			mlx.Scoped(func() { mlx.Eval(forward(0, o.Prefill)) })
-		}
-		t.m.experts.drain(true)
-		before := t.m.experts.Stats()
-		for i := o.Prefill; i < len(w.ids) && err == nil; i++ {
-			mlx.Scoped(func() {
-				start := time.Now()
-				hidden := forward(i, i+1)
-				logits := t.m.Unembed(hidden).AsType(mlx.DTypeFloat32).Reshape(-1)
-				if logits.Dim(0) > vocab {
-					logits = logits.Slice(mlx.Slice(0, vocab))
+		cursor, prefilled := 0, 0
+		for _, r := range ranges {
+			if r[0] > cursor {
+				if cursor == 0 && r[0] <= 2048 && o.PrefillChunk == 0 && o.ScoreLast == 0 {
+					// One forward, as before chunking existed (reference files stay valid).
+					mlx.Scoped(func() { mlx.Eval(forward(0, r[0])) })
+				} else {
+					keep.Discard(t.prefillWindow(o, states, w.ids, cursor, r[0], keep))
 				}
-				lp := mlx.Sub(logits, logits.LogsumexpAxis(0, true))
-				mlx.Eval(lp)
-				elapsed += time.Since(start)
-				err = score(w, i, lp)
-			})
+				prefilled += r[0] - cursor
+			}
+			cursor = r[1]
+			t.m.experts.drain(true)
+			before := t.m.experts.Stats()
+			for i := r[0]; i < r[1] && err == nil; i++ {
+				mlx.Scoped(func() {
+					start := time.Now()
+					hidden := forward(i, i+1)
+					logits := t.m.Unembed(hidden).AsType(mlx.DTypeFloat32).Reshape(-1)
+					if logits.Dim(0) > vocab {
+						logits = logits.Slice(mlx.Slice(0, vocab))
+					}
+					lp := mlx.Sub(logits, logits.LogsumexpAxis(0, true))
+					mlx.Eval(lp)
+					elapsed += time.Since(start)
+					err = score(w, i, lp)
+				})
+			}
+			t.m.experts.drain(true)
+			after := t.m.experts.Stats()
+			total = addStats(total, subStats(after, before))
+			if err != nil {
+				break
+			}
 		}
-		t.m.experts.drain(true)
-		after := t.m.experts.Stats()
-		total = addStats(total, subStats(after, before))
+		if u := t.globalKVUsage(states); u.total() >= t.lastKV.total() {
+			t.lastKV = u
+		}
 		for _, s := range states {
 			s.Free()
 		}
@@ -482,9 +587,9 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 			return 0, total, err
 		}
 		if o.Progress != nil {
-			fmt.Fprintf(o.Progress, "  window %d/%d: %d tokens, %.0f ms/token so far (MLX active %.2f GB, cache %.2f GB, peak %.2f GB)\n", wi+1, len(o.windows()), len(w.ids),
+			fmt.Fprintf(o.Progress, "  window %d/%d: %d tokens (%d prefilled), %.0f ms/token so far (MLX active %.2f GB, cache %.2f GB, peak %.2f GB), KV %s\n", wi+1, len(o.windows()), len(w.ids), prefilled,
 				float64(elapsed.Milliseconds())/math.Max(1, float64(total.Tokens)),
-				float64(mlx.ActiveMemory())/1e9, float64(mlx.CacheMemory())/1e9, float64(mlx.PeakMemory())/1e9)
+				float64(mlx.ActiveMemory())/1e9, float64(mlx.CacheMemory())/1e9, float64(mlx.PeakMemory())/1e9, FormatKVTierUsage(t.lastKV))
 		}
 	}
 	return elapsed, total, nil
@@ -538,6 +643,7 @@ func (t *TeacherForced) newResult(p string, h refHeader, elapsed time.Duration, 
 		HitRate: s.HitRate(), ReadMB: s.PerToken(float64(s.BytesRead) / 1e6),
 		MsPerToken:  float64(elapsed.Microseconds()) / 1e3 / math.Max(1, float64(h.Positions)),
 		WallSeconds: wall.Seconds(), MLXPeakMB: float64(mlx.PeakMemory()) / 1e6,
+		KV: KVSetting{Tiers: t.m.kvTiers}.String(), KVTiers: t.lastKV.results(), KVMB: float64(t.lastKV.total()) / 1e6,
 	}
 	if t.m.experts.cfg.Mode == expertModeFast {
 		// The fast mode drops or substitutes its missed routes.
@@ -586,6 +692,7 @@ func (t *TeacherForced) runReference(o TeacherForcedOptions, h refHeader) (Polic
 	k := int(h.TopK)
 	var nll, tail float64
 	scored := 0
+	buckets := newBucketAcc(o.Buckets)
 	mlx.ResetPeakMemory()
 	wall := time.Now()
 	elapsed, stats, err := t.sweep(o, func(w window, i int, lp *mlx.Array) error {
@@ -625,6 +732,7 @@ func (t *TeacherForced) runReference(o TeacherForcedOptions, h refHeader) (Polic
 			nll -= float64(rec.lpNext)
 			scored++
 		}
+		buckets.add(i, 0, true, rec.next >= 0, -float64(rec.lpNext), 0)
 		tail += float64(rec.tail)
 		return writeRef(bw, rec)
 	})
@@ -643,6 +751,7 @@ func (t *TeacherForced) runReference(o TeacherForcedOptions, h refHeader) (Polic
 	r := t.newResult("exact", h, elapsed, stats, time.Since(wall))
 	r.Reference, r.Top1Agree = true, 1
 	r.RefTailMass = tail / float64(h.Positions)
+	r.Buckets = buckets.results()
 	if scored > 0 {
 		r.NLLExact = nll / float64(scored)
 	}
@@ -712,6 +821,7 @@ func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertP
 	klds := make([]float64, 0, h.Positions)
 	var nllExact, nllDelta, tail float64
 	agree, scored := 0, 0
+	buckets := newBucketAcc(o.Buckets)
 	mlx.ResetPeakMemory()
 	wall := time.Now()
 	elapsed, stats, err := t.sweep(o, func(w window, i int, lp *mlx.Array) error {
@@ -728,15 +838,20 @@ func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertP
 			outputs = append(outputs, qNext)
 		}
 		mlx.Eval(outputs...)
-		klds = append(klds, refKLD(&rec, q.Floats()))
-		if arg.Int() == rec.ids[0] {
+		kld := refKLD(&rec, q.Floats())
+		klds = append(klds, kld)
+		same := arg.Int() == rec.ids[0]
+		if same {
 			agree++
 		}
+		var delta float64
 		if qNext != nil {
+			delta = float64(rec.lpNext) - float64(qNext.Floats()[0])
 			nllExact -= float64(rec.lpNext)
-			nllDelta += float64(rec.lpNext) - float64(qNext.Floats()[0])
+			nllDelta += delta
 			scored++
 		}
+		buckets.add(i, kld, same, qNext != nil, -float64(rec.lpNext), delta)
 		tail += float64(rec.tail)
 		return nil
 	})
@@ -749,7 +864,9 @@ func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertP
 	r.Top1Agree = float64(agree) / n
 	if scored > 0 {
 		r.NLLExact, r.NLLDelta = nllExact/float64(scored), nllDelta/float64(scored)
+		r.PPLChange = math.Exp(r.NLLDelta) - 1
 	}
+	r.Buckets = buckets.results()
 	var sum float64
 	over := 0
 	for _, v := range klds {

@@ -1,0 +1,561 @@
+package cache
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/nn"
+)
+
+// TierConfig sets the precision of a TieredKVCache's tokens by age. Tokens
+// are grouped in Block-aligned blocks of positions; a block moves to a lower
+// precision once its newest token is old enough:
+//
+//	age = offset - blockEnd (0 for a block that has just been completed)
+//	age <  Recent       bf16
+//	age <  Q8           8-bit
+//	age <  Q4           4-bit
+//	otherwise           FloorBits
+//
+// Quantization is MLX affine with groups of GroupSize along the head
+// dimension, separately for keys and values, so every token is quantized on
+// its own and a quantized range can be cut at any position.
+type TierConfig struct {
+	Recent, Q8, Q4 int
+	FloorBits      int
+	Block          int
+	GroupSize      int
+}
+
+// DefaultTierConfig is the phase 1 default: 256 bf16, q8 to 4K, q4 to 12K,
+// then 4-bit; 64-token blocks, groups of 64.
+func DefaultTierConfig() TierConfig {
+	return TierConfig{Recent: 256, Q8: 4096, Q4: 12288, FloorBits: 4, Block: 64, GroupSize: 64}
+}
+
+// Validate checks the thresholds and that the group size divides headDim
+// (headDim 0 skips that check).
+func (c TierConfig) Validate(headDim int) error {
+	if c.Recent < 0 || c.Q8 < c.Recent || c.Q4 < c.Q8 {
+		return fmt.Errorf("tiered KV: want 0 <= recent (%d) <= q8 (%d) <= q4 (%d)", c.Recent, c.Q8, c.Q4)
+	}
+	if !slices.Contains([]int{2, 3, 4}, c.FloorBits) {
+		return fmt.Errorf("tiered KV: floor bits %d, want 2, 3 or 4", c.FloorBits)
+	}
+	if c.Block < 1 {
+		return fmt.Errorf("tiered KV: block %d, want >= 1", c.Block)
+	}
+	if !slices.Contains([]int{32, 64, 128}, c.GroupSize) {
+		return fmt.Errorf("tiered KV: group size %d, want 32, 64 or 128", c.GroupSize)
+	}
+	if headDim > 0 && headDim%c.GroupSize != 0 {
+		return fmt.Errorf("tiered KV: group size %d does not divide head dim %d", c.GroupSize, headDim)
+	}
+	return nil
+}
+
+// cuts returns the positions below which tokens are at most 8-bit, at most
+// 4-bit and at the floor for a cache holding offset tokens. Each is a
+// multiple of Block, and floorCut <= q4Cut <= q8Cut.
+func (c TierConfig) cuts(offset int) (q8Cut, q4Cut, floorCut int) {
+	cut := func(age int) int {
+		if offset-age <= 0 {
+			return 0
+		}
+		return (offset - age) / c.Block * c.Block
+	}
+	return cut(c.Recent), cut(c.Q8), cut(c.Q4)
+}
+
+// TierCounts is the number of tokens per precision (16 = bf16) that a fresh
+// cache would hold after offset tokens streamed one at a time.
+func (c TierConfig) TierCounts(offset int) map[int]int {
+	q8, q4, floor := c.cuts(offset)
+	counts := map[int]int{16: offset - q8, 8: q8 - q4}
+	counts[4] += q4 - floor
+	counts[c.FloorBits] += floor
+	for b, n := range counts {
+		if n == 0 {
+			delete(counts, b)
+		}
+	}
+	return counts
+}
+
+// TokenBytes is the size of one token's keys and values (heads x headDim
+// each) at bits (16 = bf16), with bf16 scales and biases per group.
+func (c TierConfig) TokenBytes(bits, heads, headDim int) int64 {
+	if bits >= 16 {
+		return int64(2 * heads * headDim * 2)
+	}
+	return int64(2 * heads * (headDim*bits/8 + 2*2*headDim/c.GroupSize))
+}
+
+// tieredRun is a quantized range [start, end) of keys and values: packed
+// weights, scales and biases of shape [1, heads, end-start, ...].
+type tieredRun struct {
+	start, end, bits int
+	k, v             [3]*mlx.Array
+	scope            *mlx.Scope
+}
+
+func (r *tieredRun) arrays() []*mlx.Array {
+	return []*mlx.Array{r.k[0], r.k[1], r.k[2], r.v[0], r.v[1], r.v[2]}
+}
+
+func (r *tieredRun) bytes() int64 {
+	var n int64
+	for _, a := range r.arrays() {
+		n += int64(a.NumBytes())
+	}
+	return n
+}
+
+func (r *tieredRun) close() { r.scope.Close() }
+
+// slice returns the run's arrays for positions [lo, hi) (views).
+func (r *tieredRun) slice(lo, hi int) (k, v [3]*mlx.Array) {
+	for i := range 3 {
+		k[i] = sliceTokens(r.k[i], lo-r.start, hi-r.start)
+		v[i] = sliceTokens(r.v[i], lo-r.start, hi-r.start)
+	}
+	return k, v
+}
+
+func sliceTokens(a *mlx.Array, lo, hi int) *mlx.Array {
+	return a.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(lo, hi), mlx.Slice())
+}
+
+// TieredKVCache is an append-only attention cache whose older tokens are kept
+// at lower precision (see TierConfig). The newest tokens live in a bf16
+// buffer that grows like KVCache's; older ones in quantized runs ordered by
+// position. Every token keeps its absolute position (its index in the
+// history), so position-dependent attention terms are unchanged.
+//
+// Attention reads a bf16 history: each quantized run is dequantized per
+// forward and joined with the bf16 tail. With no quantized run the history
+// is the bf16 buffer itself, laid out exactly as KVCache's, so the result is
+// bit-identical to KVCache.
+//
+// Demotion is lazy: an Update first brings the cache to the tiers of its
+// current offset (before the append), so the tokens a forward writes are
+// bf16 for that forward, and a rewind to any offset at or after the start of
+// the last Update restores exactly the state a run ending there has. A token
+// is quantized once from bf16 into the tier it reaches first (a token that
+// skips tiers in one step, as after a long prefill chunk, goes straight from
+// bf16 to its tier); a token that later moves to a lower tier is requantized
+// from its dequantized values (q8 -> q4 -> floor), which adds the higher
+// tier's rounding to the lower tier's.
+//
+// A rewind below the bf16 tail truncates the quantized runs but does not
+// return tokens to a higher precision: tiers only move down. Snapshots are
+// not supported (Snapshot and TakeSnapshots return nil), so the prefix cache
+// can rewind this cache live but cannot page a branch back in; it recomputes
+// such branches instead.
+type TieredKVCache struct {
+	cfg TierConfig
+
+	keys, values        *mlx.Array // bf16 tail buffer; index i holds position tailBase+i
+	scope               *mlx.Scope
+	tailBase, tailStart int // live tail is [tailStart, offset)
+	offset              int
+	step                int
+
+	runs []*tieredRun // quantized [0, tailStart), ordered and contiguous
+
+	heads, headDim int
+	dtype          mlx.DType
+
+	snapshots pendingSnapshots
+	stats     TierStats
+}
+
+// TierStats counts demotion work since the cache was created.
+type TierStats struct {
+	// Quantized counts tokens quantized from bf16, Requantized tokens moved
+	// from one quantized tier to a lower one.
+	Quantized, Requantized int
+}
+
+func NewTieredKVCache(cfg TierConfig) *TieredKVCache {
+	return &TieredKVCache{cfg: cfg, step: 256, scope: mlx.NewScope()}
+}
+
+// Config returns the cache's tier settings.
+func (c *TieredKVCache) Config() TierConfig { return c.cfg }
+
+// Stats returns the demotion counters.
+func (c *TieredKVCache) Stats() TierStats { return c.stats }
+
+func (c *TieredKVCache) Offset() int { return c.offset }
+
+// Assumes B = 1; heterogeneous batches use Batch.
+func (c *TieredKVCache) Update(_ *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
+	if keys.Dim(0) != 1 {
+		panic("tiered KV: one sequence per cache")
+	}
+	if c.heads == 0 {
+		c.heads, c.headDim, c.dtype = keys.Dim(1), keys.Dim(3), keys.DType()
+		if err := c.cfg.Validate(c.headDim); err != nil {
+			panic(err)
+		}
+	}
+	c.demote()
+	start := c.offset
+	c.appendTail(keys, values)
+	// No snapshots: scheduled captures stay nil. Reaching them still has to
+	// be recorded so TakeSnapshots reports one entry per offset.
+	for _, o := range c.snapshots.scheduledIn(start, c.offset) {
+		c.snapshots.captureReached(o, func(int) Snapshot { return nil })
+	}
+	return c.history()
+}
+
+func (c *TieredKVCache) View(_ *batch.Batch) *nn.KVHistory {
+	if c.keys == nil && len(c.runs) == 0 {
+		return nn.NewKVHistory(nil, nil, nil)
+	}
+	return c.history()
+}
+
+// appendTail writes [offset, offset+L) into the bf16 buffer, growing it the
+// way KVCache does.
+func (c *TieredKVCache) appendTail(keys, values *mlx.Array) {
+	B, H, L, Dk, Dv := keys.Dim(0), keys.Dim(1), keys.Dim(2), keys.Dim(3), values.Dim(3)
+	if c.keys == nil {
+		c.tailBase, c.tailStart = c.offset, c.offset
+	}
+	prev := c.offset - c.tailBase
+	if c.keys == nil || prev+L > c.keys.Dim(2) {
+		steps := (c.step + L - 1) / c.step
+		newKeys := mlx.Zeros(keys.DType(), B, H, steps*c.step, Dk)
+		newValues := mlx.Zeros(values.DType(), B, H, steps*c.step, Dv)
+		if c.keys != nil {
+			if prev%c.step != 0 {
+				c.keys.Set(sliceTokens(c.keys, 0, prev))
+				c.values.Set(sliceTokens(c.values, 0, prev))
+			}
+			c.keys.Set(c.keys.Concatenate(2, newKeys))
+			c.values.Set(c.values.Concatenate(2, newValues))
+		} else {
+			c.keys, c.values = newKeys, newValues
+			c.scope.Attach(c.keys, c.values)
+		}
+	}
+	c.offset += L
+	c.keys.Set(c.keys.SliceUpdate(keys, mlx.Slice(), mlx.Slice(), mlx.Slice(prev, prev+L), mlx.Slice()))
+	c.values.Set(c.values.SliceUpdate(values, mlx.Slice(), mlx.Slice(), mlx.Slice(prev, prev+L), mlx.Slice()))
+}
+
+// history joins the dequantized runs and the live bf16 tail.
+func (c *TieredKVCache) history() *nn.KVHistory {
+	var tailK, tailV *mlx.Array
+	if c.keys != nil && c.offset > c.tailStart {
+		tailK = sliceTokens(c.keys, c.tailStart-c.tailBase, c.offset-c.tailBase)
+		tailV = sliceTokens(c.values, c.tailStart-c.tailBase, c.offset-c.tailBase)
+	}
+	if len(c.runs) == 0 {
+		return nn.NewKVHistory(tailK, tailV, nil)
+	}
+	ks := make([]*mlx.Array, 0, len(c.runs)+1)
+	vs := make([]*mlx.Array, 0, len(c.runs)+1)
+	for _, r := range c.runs {
+		ks = append(ks, c.dequantize(r.k, r.bits))
+		vs = append(vs, c.dequantize(r.v, r.bits))
+	}
+	if tailK != nil {
+		ks, vs = append(ks, tailK), append(vs, tailV)
+	}
+	if len(ks) == 1 {
+		return nn.NewKVHistory(ks[0], vs[0], nil)
+	}
+	return nn.NewKVHistory(mlx.Concatenate(ks, 2), mlx.Concatenate(vs, 2), nil)
+}
+
+func (c *TieredKVCache) dequantize(q [3]*mlx.Array, bits int) *mlx.Array {
+	return mlx.Dequantize(q[0], q[1], q[2], c.cfg.GroupSize, bits, "affine", nil).AsType(c.dtype)
+}
+
+func (c *TieredKVCache) quantize(x *mlx.Array, bits int) [3]*mlx.Array {
+	w, s, b := mlx.Quantize(x, c.cfg.GroupSize, bits, "affine")
+	return [3]*mlx.Array{w, s, b}
+}
+
+// piece is a range of the new quantized history being assembled by demote:
+// either an unchanged run (whole) or new arrays.
+type piece struct {
+	start, end, bits int
+	run              *tieredRun // unchanged run, reused as is
+	k, v             [3]*mlx.Array
+}
+
+// demote brings every token to min(its precision, the tier of its age at
+// the current offset).
+func (c *TieredKVCache) demote() {
+	if c.offset == 0 {
+		return
+	}
+	q8Cut, q4Cut, floorCut := c.cfg.cuts(c.offset)
+	zones := []struct{ end, bits int }{{floorCut, c.cfg.FloorBits}, {q4Cut, 4}, {q8Cut, 8}}
+	// target is the tier bits of position p (16 at or after q8Cut).
+	target := func(p int) (bits, zoneEnd int) {
+		for _, z := range zones {
+			if p < z.end {
+				return z.bits, z.end
+			}
+		}
+		return 16, c.offset
+	}
+
+	work := c.tailStart < q8Cut
+	for _, r := range c.runs {
+		if b, _ := target(r.start); b < r.bits {
+			work = true
+			break
+		}
+	}
+	if !work {
+		return
+	}
+
+	var pieces []piece
+	for _, r := range c.runs {
+		if b, _ := target(r.start); b >= r.bits {
+			pieces = append(pieces, piece{start: r.start, end: r.end, bits: r.bits, run: r})
+			continue
+		}
+		for p := r.start; p < r.end; {
+			b, zoneEnd := target(p)
+			b = min(b, r.bits)
+			end := min(zoneEnd, r.end)
+			if b < r.bits {
+				// Requantize from the dequantized run: the only copy left.
+				for end < r.end {
+					if nb, ze := target(end); min(nb, r.bits) == b {
+						end = min(ze, r.end)
+					} else {
+						break
+					}
+				}
+				k, v := r.slice(p, end)
+				pieces = append(pieces, piece{start: p, end: end, bits: b,
+					k: c.quantize(c.dequantize(k, r.bits), b), v: c.quantize(c.dequantize(v, r.bits), b)})
+				c.stats.Requantized += end - p
+			} else {
+				end = r.end
+				k, v := r.slice(p, end)
+				pieces = append(pieces, piece{start: p, end: end, bits: b, k: k, v: v})
+			}
+			p = end
+		}
+	}
+	for p := c.tailStart; p < q8Cut; {
+		b, zoneEnd := target(p)
+		end := min(zoneEnd, q8Cut)
+		k := sliceTokens(c.keys, p-c.tailBase, end-c.tailBase)
+		v := sliceTokens(c.values, p-c.tailBase, end-c.tailBase)
+		pieces = append(pieces, piece{start: p, end: end, bits: b, k: c.quantize(k, b), v: c.quantize(v, b)})
+		c.stats.Quantized += end - p
+		p = end
+	}
+	if c.tailStart < q8Cut {
+		c.tailStart = q8Cut
+		c.compactTail()
+	}
+
+	// Join neighbours of equal precision so attention dequantizes one run
+	// per tier.
+	var runs []*tieredRun
+	var reused []*tieredRun
+	for i := 0; i < len(pieces); {
+		j := i + 1
+		for j < len(pieces) && pieces[j].bits == pieces[i].bits {
+			j++
+		}
+		if j == i+1 && pieces[i].run != nil {
+			runs = append(runs, pieces[i].run)
+			reused = append(reused, pieces[i].run)
+			i = j
+			continue
+		}
+		r := &tieredRun{start: pieces[i].start, end: pieces[j-1].end, bits: pieces[i].bits, scope: mlx.NewScope()}
+		for a := range 3 {
+			var ks, vs []*mlx.Array
+			for _, p := range pieces[i:j] {
+				pk, pv := p.k[a], p.v[a]
+				if p.run != nil {
+					pk, pv = p.run.k[a], p.run.v[a]
+				}
+				ks, vs = append(ks, pk), append(vs, pv)
+			}
+			if len(ks) == 1 {
+				r.k[a], r.v[a] = mlx.Contiguous(ks[0], false), mlx.Contiguous(vs[0], false)
+			} else {
+				r.k[a], r.v[a] = mlx.Concatenate(ks, 2), mlx.Concatenate(vs, 2)
+			}
+		}
+		r.scope.Attach(r.arrays()...)
+		runs = append(runs, r)
+		i = j
+	}
+	for _, r := range c.runs {
+		if !slices.Contains(reused, r) {
+			r.close()
+		}
+	}
+	c.runs = runs
+}
+
+// compactTail drops the demoted head of the bf16 buffer.
+func (c *TieredKVCache) compactTail() {
+	shift := c.tailStart - c.tailBase
+	if c.keys == nil || shift <= 0 {
+		return
+	}
+	if c.tailStart >= c.offset {
+		c.scope.Close()
+		c.keys, c.values = nil, nil
+		c.tailBase = c.tailStart
+		return
+	}
+	end := c.keys.Dim(2)
+	c.keys.Set(mlx.Contiguous(sliceTokens(c.keys, shift, end), false))
+	c.values.Set(mlx.Contiguous(sliceTokens(c.values, shift, end), false))
+	c.tailBase = c.tailStart
+}
+
+func (c *TieredKVCache) State() []*mlx.Array {
+	var state []*mlx.Array
+	for _, r := range c.runs {
+		state = append(state, r.arrays()...)
+	}
+	if c.keys != nil && c.offset > c.tailStart {
+		state = append(state, sliceTokens(c.keys, c.tailStart-c.tailBase, c.offset-c.tailBase),
+			sliceTokens(c.values, c.tailStart-c.tailBase, c.offset-c.tailBase))
+	}
+	return state
+}
+
+// TierBytes reports the stored tokens and bytes per precision (16 = bf16).
+// The bf16 entry counts the allocated tail buffer, including its spare
+// capacity.
+func (c *TieredKVCache) TierBytes() map[int]TierUsage {
+	out := map[int]TierUsage{}
+	for _, r := range c.runs {
+		u := out[r.bits]
+		u.Tokens += r.end - r.start
+		u.Bytes += r.bytes()
+		out[r.bits] = u
+	}
+	if c.keys != nil {
+		u := out[16]
+		u.Tokens += c.offset - c.tailStart
+		u.Bytes += int64(c.keys.NumBytes() + c.values.NumBytes())
+		out[16] = u
+	}
+	return out
+}
+
+// TierUsage is one precision's share of a cache.
+type TierUsage struct {
+	Tokens int
+	Bytes  int64
+}
+
+func (c *TieredKVCache) PrepareSnapshots(offsets []int) { c.snapshots.prepare(c.offset, offsets) }
+func (c *TieredKVCache) TakeSnapshots() []Snapshot      { return c.snapshots.take() }
+
+// Snapshot is not supported; see TieredKVCache.
+func (c *TieredKVCache) Snapshot(int) Snapshot { return nil }
+
+// Restore rewinds the live cache (snapshot nil). Tokens already demoted
+// stay at their precision. Snapshots are never issued, so any other
+// snapshot is refused.
+func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
+	if snapshot != nil || target < 0 || target > c.offset {
+		return false
+	}
+	if target >= c.tailStart {
+		c.offset = target
+		return true
+	}
+	// Cut the quantized runs at target and drop the bf16 tail.
+	var runs []*tieredRun
+	for _, r := range c.runs {
+		switch {
+		case r.end <= target:
+			runs = append(runs, r)
+		case r.start >= target:
+			r.close()
+		default:
+			k, v := r.slice(r.start, target)
+			cut := &tieredRun{start: r.start, end: target, bits: r.bits, scope: mlx.NewScope()}
+			for a := range 3 {
+				cut.k[a], cut.v[a] = mlx.Contiguous(k[a], false), mlx.Contiguous(v[a], false)
+			}
+			cut.scope.Attach(cut.arrays()...)
+			mlx.AsyncEval(cut.arrays()...)
+			r.close()
+			runs = append(runs, cut)
+		}
+	}
+	c.runs = runs
+	c.scope.Close()
+	c.keys, c.values = nil, nil
+	c.offset, c.tailBase, c.tailStart = target, target, target
+	return true
+}
+
+// Merge and Split only see the nil snapshots this cache issues.
+func (c *TieredKVCache) Merge(parent, child Snapshot) Snapshot {
+	for _, s := range []Snapshot{parent, child} {
+		if s != nil {
+			s.Close()
+		}
+	}
+	return nil
+}
+
+func (c *TieredKVCache) Split(snapshot Snapshot, _ int) (Snapshot, Snapshot) {
+	if snapshot != nil {
+		snapshot.Close()
+	}
+	return nil, nil
+}
+
+func (c *TieredKVCache) Free() {
+	for _, r := range c.runs {
+		r.close()
+	}
+	c.runs = nil
+	c.scope.Close()
+	c.keys, c.values = nil, nil
+	c.offset, c.tailBase, c.tailStart = 0, 0, 0
+	c.snapshots = pendingSnapshots{}
+}
+
+// Batch lets several requests' tiered caches share a forward; each row
+// keeps its own tiers.
+func (c *TieredKVCache) Batch(rows []Cache) (Layer, error) {
+	for i, r := range rows {
+		if _, ok := r.(*TieredKVCache); !ok {
+			return nil, fmt.Errorf("tiered KV: row %d cache is %T", i, r)
+		}
+	}
+	return &attentionBatch{batchedLayer{rows: rows}}, nil
+}
+
+// estimateBytes is the live size of a cache holding tokens tokens, streamed
+// one at a time, plus a second bf16 tail for growth copies.
+func (c *TieredKVCache) estimateBytes(tokens int) int64 {
+	var n int64
+	for bits, count := range c.cfg.TierCounts(tokens) {
+		n += int64(count) * c.cfg.TokenBytes(bits, c.heads, c.headDim)
+		if bits == 16 {
+			n += int64(count+c.step) * c.cfg.TokenBytes(16, c.heads, c.headDim)
+		}
+	}
+	return n
+}

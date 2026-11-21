@@ -28,6 +28,9 @@ type targetModel struct {
 	// experts is the SSD expert cache of an oQ checkpoint, nil when every
 	// expert loads into RAM.
 	experts *expertCache
+	// kvTiers, when set, makes the global layers' caches age-tiered
+	// (kv_tiers.go); nil keeps bf16 KVCache.
+	kvTiers *cache.TierConfig
 
 	Embed         nn.EmbeddingLayer
 	EmbedNorm     *mlx.Array
@@ -96,6 +99,13 @@ func newModel(root *model.Root) (model.Model, error) {
 	}
 
 	m := &targetModel{config: cfg.Text, plan: plan, tok: tok}
+	tiers, err := loadKVTiers()
+	if err != nil {
+		return nil, err
+	}
+	if err := m.SetKVTiers(tiers); err != nil {
+		return nil, err
+	}
 	oq, skipped := oqManifestLayout(root.Manifest.TensorLayers())
 	m.skipped = skipped
 	if oq {
@@ -200,6 +210,8 @@ func (m *targetModel) NewCaches() []cache.Cache {
 		a := m.Layers[visit.layer].Attention
 		if a.window > 0 {
 			states = append(states, cache.NewOrderedWindowKVCache(a.window))
+		} else if m.kvTiers != nil {
+			states = append(states, cache.NewTieredKVCache(*m.kvTiers))
 		} else {
 			states = append(states, cache.NewKVCache())
 		}
@@ -221,6 +233,7 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 			t.beginForward(b.SeqOffsets, b.InputIDs.Dim(0), b.InputIDs.Dim(1))
 		}
 	}
+	tieredBefore := firstTieredOffset(caches)
 	embeddings := m.embedTokens(b.InputIDs)
 	state := residualStream{partial: m.imageEmbeddings(b, embeddings)}
 	var prelude residualStream
@@ -254,6 +267,9 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 		state = layer.forward(state, messages, b, layerCaches, visit.layer%m.config.ResidualBlockSize == 0, visit.pass, m.config)
 	}
 	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), m.OutputNorm, m.config.NormEps)
+	if tieredBefore >= 0 {
+		m.logKVTiers(caches, tieredBefore)
+	}
 	if m.experts != nil {
 		hidden = m.experts.endForward(hidden, b.InputIDs.Dim(0)*b.InputIDs.Dim(1))
 	}
