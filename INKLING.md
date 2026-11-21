@@ -106,3 +106,15 @@ helpers in `mlx/host_update.go` (FromBytes, Depends, Available, Bytes, DataPoint
   in the runner calls yet).
 - **Stats:** `targetModel.ExpertCacheStats()` (hit rate, routes, misses, miss mass, loads, MB read, slot bytes,
   syncs); logged at DEBUG every 64 forwards.
+
+## First real-weights runs (2026-11-21, 600 MB expert budget = 217 slots, 7% of experts; num_ctx 1024)
+RAM gate allowed only ~3.3 GB (5.8 GB reclaimable with other apps open), so the budget was the minimum.
+| mode | decode tok/s | prefill tok/s | hit rate | experts read / token | quality |
+|---|---|---|---|---|---|
+| exact | 4.2-4.4 | 6-10 | 49% | ~195 (~550 MB) | correct, coherent reasoning (Fibonacci, Paris) |
+| fast | 18.8 | 11.5 | 43% of routes; 45% of routing mass missed | promotions only | broken: empty output |
+- Load 2.9 s. Pressure stayed normal in exact mode, went to "warning" in fast mode; no watchdog trip.
+- The first import had `TEMPLATE {{ .Prompt }}`; tags were recreated with `RENDERER inkling2` / `PARSER inkling2`
+  (`inkling2-mini:oq25e` = fast default, `inkling2-mini:oq25e-exact`). Env `OLLAMA_INKLING_EXPERT_MODE` overrides the tag.
+- Next: larger budgets need more free RAM (quit other apps); calibrate (route log) to build plan.json; fast mode
+  must be gated on miss mass.
