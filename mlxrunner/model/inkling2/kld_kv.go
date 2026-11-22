@@ -92,11 +92,7 @@ func (o TeacherForcedOptions) prefillChunk(offset, heads int) int {
 	if budget <= 0 {
 		budget = DefaultChunkScratchBytes
 	}
-	q := 2048
-	for q > 64 && int64(12*heads)*int64(q)*int64(offset+q) > budget {
-		q /= 2
-	}
-	return q
+	return prefillChunkFor(offset, heads, budget)
 }
 
 // DefaultChunkScratchBytes is the auto prefill chunk's attention budget.

@@ -24,6 +24,22 @@ func prefillChunkSize() int {
 	return 2 << 10
 }
 
+// prefillChunkCap, when set by the loaded model, caps the prefill chunk that
+// starts at a given offset (0 = no cap). A model whose prefill attention
+// buffers grow with the number of keys uses it to bound their size.
+var prefillChunkCap func(offset int) int
+
+// prefillChunkSizeAt is the prefill chunk for a chunk starting at offset.
+func prefillChunkSizeAt(offset int) int {
+	n := prefillChunkSize()
+	if prefillChunkCap != nil {
+		if c := prefillChunkCap(offset); c > 0 && c < n {
+			n = c
+		}
+	}
+	return n
+}
+
 // prefillPlan holds the absolute batch ends for models that are sensitive to
 // prefill width. Compute it from the prompt before looking at cached state.
 type prefillPlan []int
@@ -38,7 +54,7 @@ func planPrefill(length int, items []mediaItem) prefillPlan {
 
 	var plan prefillPlan
 	for pos := 0; pos < end; {
-		n := min(prefillChunkSize(), end-pos)
+		n := min(prefillChunkSizeAt(pos), end-pos)
 		for len(offsets) > 0 && offsets[0] <= pos {
 			offsets = offsets[1:]
 		}
@@ -88,7 +104,7 @@ func (s *cacheSession) scheduleGenerationSnapshots() {
 		if i > 0 {
 			start = s.prefill[i-1]
 		}
-		if end := s.prefill[i]; end-start == prefillChunkSize() {
+		if end := s.prefill[i]; end-start == prefillChunkSizeAt(start) {
 			offsets = append(offsets, end)
 			break
 		}
@@ -217,7 +233,7 @@ func (p *prefillCursor) step(ctx context.Context) (bool, error) {
 		}
 		n = plan[i] - p.position
 	} else {
-		chunk := min(prefillChunkSize(), len(tokens)-p.processed-1)
+		chunk := min(prefillChunkSizeAt(p.position), len(tokens)-p.processed-1)
 		n = p.media.extendChunk(p.position, chunk, len(p.session.inputs)-1)
 	}
 	mlx.Scoped(func() {

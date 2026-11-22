@@ -271,3 +271,10 @@ for (int r = 0; r < min(rows, Queries - rowStart); ++r) {
 }
 `},
 }
+
+// SupportsRelativeAttentionPrefill reports whether the fused relative-position
+// prefill kernel runs on this device. Without it, prefill attention falls back
+// to dense float32 bias, score and mask buffers of heads x queries x keys.
+func SupportsRelativeAttentionPrefill() bool {
+	return MetalIsAvailable() && supportsRelativeAttentionPrefill(kernelDevice())
+}

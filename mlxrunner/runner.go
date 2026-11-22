@@ -203,6 +203,10 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		}
 
 		r.Model = m
+		prefillChunkCap = nil
+		if c, ok := m.(interface{ PrefillChunkCap(offset int) int }); ok {
+			prefillChunkCap = c.PrefillChunkCap
+		}
 		mlx.EnableCompile()
 		// Speech-only models have no tokenizer; models that also chat need
 		// the text pipeline.

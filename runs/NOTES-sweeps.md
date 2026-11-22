@@ -67,3 +67,22 @@ weights had never run before (earlier real runs: short prompts or single-token t
 not yet verified: lazy graph keeps the whole chunk forward alive (expert segments loaded for prefill across
 48 visits; base-M5 dense fp32 attention-bias fallback ~0.8 GB per global visit at 8K x 1024). Fix first:
 per-visit eval barriers / memory accounting in long prefill, chunk sizing in the runner too.
+
+## Prefill memory fixed (2026-11-21)
+- Cause: one function scope for all 48 visits while the expert cache evaluates inside each visit -> every
+  visit's evaluated intermediates held until the forward ended (+1.16 GB per visit at a 1,024-token chunk).
+  Fix `890b5b3`: per-visit function scopes; routing deltas attached to the expert cache's held scope.
+- Runner: position-aware prefill chunks via an optional model hook; Inkling caps chunks on devices without the
+  fused relative-attention prefill kernel (base M5) so dense attention buffers stay ~512 MB
+  (OLLAMA_INKLING_PREFILL_SCRATCH_MB): 1,024 tokens at offset 0, 256 at 4K, 64 at 16K+.
+- Real server check (1.2 GB budget, threshold default, router prefetch): 8,796-token prompt prefilled in 94 s
+  (94 tok/s), decode 8.1 tok/s, memory pressure normal for the whole run, correct answer.
+
+## Tiered KV at 8K (1.2 GB budget, exact + router prefetch, tiers q8@1024, q4@3072, scored 768 positions)
+| floor | KLD 1K-3K | KLD 3K+ | ppl change | global KV |
+|---|---|---|---|---|
+| bf16 ref | 0 | 0 | 0 | 268 MB |
+| 4 | 0.0004 | 0.0008 | +0.04..+0.15% | 89 MB |
+| 3 | 0.0004 | 0.0038 | +0.15..+0.21% | 79 MB |
+Both pass the +1% perplexity gate; floor 4 preferred. Not run yet: needle recall, 32K (RAM). Reference tail mass
+0.14 on this docs/code text, so KLD is a looser lower bound here; top-1 94-95%.

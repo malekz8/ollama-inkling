@@ -137,7 +137,7 @@ func (p *evaluationState) step(ctx context.Context) (bool, error) {
 		return true, p.consume(out)
 	}
 	if p.position < len(p.input.Tokens) {
-		n := p.media.extendChunk(p.position, min(prefillChunkSize(), len(p.input.Tokens)-p.position), len(p.input.Tokens))
+		n := p.media.extendChunk(p.position, min(prefillChunkSizeAt(p.position), len(p.input.Tokens)-p.position), len(p.input.Tokens))
 		mlx.Scoped(func() {
 			h, _ := p.r.Model.Forward(p.inputBatch(p.position, n), cache.Layers(p.session.caches[:len(p.session.caches)-1]))
 			p.hidden.Append(h)
@@ -252,7 +252,7 @@ func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int
 		return nil, 0
 	}
 	slots := []*batchSlot{first}
-	n := min(prefillChunkSize(), len(p.input.Tokens)-p.position)
+	n := min(prefillChunkSizeAt(p.position), len(p.input.Tokens)-p.position)
 	for _, slot := range s.slots {
 		if slot == nil || slot == first || slot.evaluation == nil || slot.evaluation.request.ctx.Err() != nil {
 			continue
@@ -261,7 +261,7 @@ func (s *batchScheduler) cachedForwardSlots(first *batchSlot) ([]*batchSlot, int
 		if other.session == nil || other.position == len(other.input.Tokens) {
 			continue
 		}
-		candidate := min(n, len(other.input.Tokens)-other.position, prefillChunkSize()/(len(slots)+1))
+		candidate := min(n, len(other.input.Tokens)-other.position, prefillChunkSizeAt(other.position)/(len(slots)+1))
 		rows := append(slots, slot)
 		// Reducing a common chunk can expose a different media boundary in
 		// another row. Stop only when all rows accept the same length.
