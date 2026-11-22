@@ -22,7 +22,7 @@ integration/testdata/models/
 /runs/*
 !/runs/*.py
 !/runs/*.sh
-!/runs/NOTES-sweeps.md
+!/runs/NOTES-*.md
 !/runs/eval_text.txt
 !/runs/calib_text.txt
 !/runs/chat_eval.jsonl

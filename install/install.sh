@@ -7,16 +7,23 @@
 #     fork's model runner (the server stays up; the next request reloads)
 # Stock Ollama.app on 11434 is not touched (still auto-updates). Uninstall: install/uninstall.sh
 # Re-run after rebuilding the fork to update the installed copy. Options (env): PORT=11435 BUDGET_MB=2500
-# CTX=32768 KV=tiered.
+# CTX=32768 KV=tiered WEB=duckduckgo|ollama|off NVFP4=act|weight. A re-run keeps the installed service's
+# values for the options you do not pass.
 set -euo pipefail
 repo="${0:A:h:h}"
 dest="$HOME/.local/ollama-inkling"
 label="com.locallama.ollama-inkling"
 plist="$HOME/Library/LaunchAgents/$label.plist"
-port="${PORT:-11435}"
-budget="${BUDGET_MB:-2500}"
-ctx="${CTX:-32768}"          # context cap (KV grows with use, so short chats stay small)
-kv="${KV:-}"                 # KV=tiered: age-tiered global-layer KV (q8/q4, system+user pinned bf16)
+installed() {   # value of an env var in the installed service, if any
+  [[ -f "$plist" ]] && plutil -extract "EnvironmentVariables.$1" raw -o - "$plist" 2>/dev/null || true
+}
+old_host="$(installed OLLAMA_HOST)"
+port="${PORT:-${old_host##*:}}"; port="${port:-11435}"
+budget="${BUDGET_MB:-$(installed OLLAMA_INKLING_EXPERT_BUDGET_MB)}"; budget="${budget:-2500}"
+ctx="${CTX:-$(installed OLLAMA_CONTEXT_LENGTH)}"; ctx="${ctx:-32768}"   # context cap (KV grows with use)
+kv="${KV-$(installed OLLAMA_INKLING_KV)}"        # KV=tiered: age-tiered global-layer KV (q8/q4, system+user pinned bf16)
+web="${WEB-$(installed OLLAMA_INKLING_WEB)}"     # web_search/web_fetch backend (default duckduckgo)
+nvfp4="${NVFP4-$(installed OLLAMA_INKLING_NVFP4)}"   # oQ4e NVFP4 experts: act (default) or weight
 
 [[ -x "$repo/ollama" ]] || { echo "build the fork first: go build -o ollama . (in $repo)" >&2; exit 1; }
 [[ -f "$repo/build/lib/ollama/mlx_metal_v4/libmlx.dylib" ]] || { echo "missing $repo/build/lib/ollama (CMake build)" >&2; exit 1; }
@@ -51,6 +58,8 @@ cat > "$plist" <<PLIST
     <key>OLLAMA_INKLING_EXPERT_BUDGET_MB</key><string>$budget</string>
     <key>OLLAMA_CONTEXT_LENGTH</key><string>$ctx</string>
 $([[ -n "$kv" ]] && echo "    <key>OLLAMA_INKLING_KV</key><string>$kv</string>")
+$([[ -n "$web" ]] && echo "    <key>OLLAMA_INKLING_WEB</key><string>$web</string>")
+$([[ -n "$nvfp4" ]] && echo "    <key>OLLAMA_INKLING_NVFP4</key><string>$nvfp4</string>")
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -76,7 +85,7 @@ for i in {1..40}; do
   sleep 0.5
 done
 if curl -sf "http://127.0.0.1:$port/api/version" >/dev/null; then
-  echo "ollama-inkling $(cat "$dest/VERSION" 2>/dev/null) is serving on http://127.0.0.1:$port (expert budget $budget MB, ctx $ctx${kv:+, KV $kv})"
+  echo "ollama-inkling $(cat "$dest/VERSION" 2>/dev/null) is serving on http://127.0.0.1:$port (expert budget $budget MB, ctx $ctx${kv:+, KV $kv}${web:+, web $web}${nvfp4:+, NVFP4 $nvfp4})"
   echo "  OLLAMA_HOST=127.0.0.1:$port $dest/bin/ollama run inkling2-mini:oq25e"
   echo "  log: ~/Library/Logs/ollama-inkling.log   uninstall: $repo/install/uninstall.sh"
 else
