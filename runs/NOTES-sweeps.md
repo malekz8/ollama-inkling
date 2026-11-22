@@ -99,3 +99,30 @@ floor 4. Reference and bf16 replay from the earlier run (runs/kld-chat-pin/ref.b
 Pinning cuts mean KLD 11% for 7 MB here (only ~400 of the 7.2K tokens are system/user; agent chats are mostly
 tool output). Both pass. Floor 3 and the 32K needle test were skipped (user's call: needle needs ~9 GB free).
 Tiered decode costs ~10-15% at 7K (dequantized runs per step); its gain is ~150 MB more room for experts.
+
+## Thinking-only penalties and MTP on real weights (2026-11-21, `runs/think_mtp_eval.py`, `runs/think-mtp.jsonl`)
+Server via guarded_serve.sh, 1.2 GB expert budget, greedy (temp 0, seed 7), num_predict 1000, three synthetic
+prompts (trains: meeting time; boxes: mislabeled boxes; code: is_balanced). Threshold mode makes output depend on
+which experts are resident, so runs on different servers/tags are not token-identical by design.
+
+Penalties (46 tokens @ -2 inside thinking), thinking on, tag oq25e:
+| prompt | markers / 100 thinking words, off -> on | thinking words, off -> on | outcome |
+|---|---|---|---|
+| trains | 2.31 -> 1.43 | 476 -> 491 (both hit the 1000-token cap) | - |
+| boxes | 4.83 -> 4.89 | 663 -> 613 (both capped) | topic words ("wrong" labels, "or") dominate |
+| code | 3.95 -> 2.37 | 557+ (capped, no answer) -> 169 | on: finished in 425 tokens with a correct function |
+Identity outside thinking: a raw greedy completion that starts in `<|content_text|>` (exact tag, 80 tokens) is
+byte-identical with penalties off (test server, 1.2 GB) and on (installed service, 1.5 GB) -> `runs/raw_identity.sh`.
+Note: with think=false Inkling still writes a hidden thinking segment (the parser drops it; trains think-off took 851
+tokens for a one-line answer), so the penalties also act there.
+
+MTP (tag oq25e-mtp, DSpark block 8 with the runner's adaptive depth), same prompts, decode tok/s base -> mtp:
+| prompt | think on | think off |
+|---|---|---|
+| trains | 9.89 -> 9.32 | 9.75 -> 9.64 |
+| boxes | 7.97 -> 8.11 | 7.36 -> 8.70 |
+| code | 8.17 -> 9.18 | 8.46 -> 8.30 |
+Mean 8.60 -> 8.88 tok/s (+3%, within noise). Acceptance 0.36-0.67 (first draft token ~0.78), accepted 0.34-1.63
+tokens per round; the depth controller settles at 1-2 drafts. Why: verifying k rows costs 123 ms (plain) ->
+204 (1 draft) -> 258 (2) -> 338 (3) -> 430 ms (7): each extra row routes to new experts that must come off the SSD.
+MTP pays only with a much bigger resident expert set (or expert-aware drafting). Default stays threshold, no draft.

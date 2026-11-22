@@ -1,9 +1,9 @@
 # Inkling-2-Mini on a 16 GB Mac: fork report (2026-11-21)
 
-Fork of Ollama v0.40.17 in `locallama/ollama-inkling`, branch `inkling-ssd` (14 commits, `6ed5c90`..`6e1efd2`).
+Fork of Ollama v0.40.17 in `locallama/ollama-inkling`, branch `inkling-ssd` (`6ed5c90`..HEAD).
 Model: `mlx-community/Inkling-2-Mini-oQ2.5e-mtp` (11.5 GB on disk; 26.4B total, 3.4B active; 128 experts x
-24 layers, top-8; layers 6-17 run 3 times per token). Imported as `inkling2-mini:oq25e` (default mode) and
-`inkling2-mini:oq25e-exact`. Measurements: `runs/NOTES-sweeps.md`. Design details: `INKLING.md`,
+24 layers, top-8; layers 6-17 run 3 times per token). Imported as `inkling2-mini:oq25e` (default mode),
+`inkling2-mini:oq25e-exact` and `inkling2-mini:oq25e-mtp` (with the bundled drafter). Measurements: `runs/NOTES-sweeps.md`. Design details: `INKLING.md`,
 `PREFETCH-DESIGN.md`.
 
 ## Features
@@ -20,8 +20,12 @@ Model: `mlx-community/Inkling-2-Mini-oQ2.5e-mtp` (11.5 GB on disk; 26.4B total, 
 | 8 | Per-visit memory scopes in the forward | done | fixed long-prefill blow-up (+1.16 GB per visit before) |
 | 9 | Position-aware prefill chunks in the runner (Inkling caps them without fused attention kernels) | done | 8.8K-token prompt via `ollama serve`: 94 tok/s prefill, normal pressure |
 | 10 | Tiered KV, phase 1: global-layer KV by age, bf16 -> q8 -> q4 -> floor | done, off by default | 8K: floor 4 +0.04-0.15% perplexity, KV 268 -> 89 MB |
-| 11 | Tiered KV, phase 2: system and user tokens pinned at bf16 | done, off by default | tiny model: KLD 0.0005 pinned vs 0.0009 unpinned; real-weights check not finished |
+| 11 | Tiered KV, phase 2: system and user tokens pinned at bf16 | done, off by default | real 7.2K agent chat, floor 4: KLD 0.00214 unpinned vs 0.00191 pinned, KV 243 -> 89 MB |
 | 12 | Tolerant watchdogs (stop only after 5 s of critical pressure), guarded test launcher | done | |
+| 13 | Thinking-only penalties: 46 overthinking-marker tokens at -2, only inside `<\|content_thinking\|>` (generic sampler gate, speculation-aware) | done, on by default | markers/100 thinking words 2.31 -> 1.43 and 3.95 -> 2.37; code prompt finished in 425 tokens instead of hitting 1000; answers outside thinking byte-identical |
+| 14 | MTP drafting: bundled DSpark drafter imported (`inkling2-mini:oq25e-mtp`) | done, optional tag | acceptance ~0.5; only +3% decode at 1.2 GB (each verify row pulls more experts off the SSD) |
+| 15 | Installed beside stock Ollama: LaunchAgent on 127.0.0.1:11435 with a runner watchdog, uninstall script | done, installed | stock Ollama.app on 11434 untouched |
+| 16 | qwenara studio entry `inkling2-mini` (threshold / mtp / exact) through `serve-inkling-ollama.sh` + `inkling_shim.py` | done | studio-shaped streaming request: thinking, tool call, tool-result round all correct |
 
 Typical speed today (1.2-2 GB expert budget, limited by free RAM with apps open): decode 7.6-8.6 tok/s,
 prefill ~94 tok/s. Bigger budgets cut SSD reads sharply (simulated: 2.5 GB -> 67 fetches/token, 5.5 GB -> 25).
@@ -35,7 +39,25 @@ All commands from `~/Desktop/Claude Code Projects/locallama/ollama-inkling`.
 GOFLAGS=-mod=mod GOPROXY=off GOTOOLCHAIN=local go test ./mlx/ ./mlxrunner/ ./mlxrunner/cache/ ./mlxrunner/model/inkling2/ ./cmd/inkling-kld/ ./create/... ./model/renderers/
 ```
 
-**Chat with the model (real load: check free RAM first; needs ~ 2.5 GB + budget + 2.5 GB margin)**
+**Use the installed service (127.0.0.1:11435; loads on the first request, unloads after 5 min idle)**
+```
+OLLAMA_HOST=127.0.0.1:11435 ~/.local/ollama-inkling/bin/ollama run inkling2-mini:oq25e       # or :oq25e-mtp, :oq25e-exact
+```
+It has a fixed 1.5 GB expert budget and no RAM gate of its own (its watchdog stops the model runner after 5 s of
+critical pressure), so check free RAM (~5 GB needed) before a long session. Log: `~/Library/Logs/ollama-inkling.log`.
+Settings: re-run `install/install.sh` with `BUDGET_MB=`, `CTX=`, `KV=tiered`, `PORT=`; remove with `install/uninstall.sh`.
+
+**In qwenara studio:** `cd ../qwenara-studio && MODEL=inkling2-mini ./start.sh`, or pick "Inkling-2-Mini" in the
+model picker (mode threshold, mtp or exact). Shim tests: `python3 -I -m unittest discover -s tests -p 'test_inkling_shim.py'`.
+
+**Thinking penalties and MTP** (against a running server):
+```
+python3 -I runs/think_mtp_eval.py --port 11435 --model inkling2-mini:oq25e --label mine --out runs/mine.jsonl
+runs/raw_identity.sh 11435 inkling2-mini:oq25e-exact /tmp/answer.txt      # answer text, penalties never apply here
+```
+Penalties: `OLLAMA_INKLING_THINK_BIAS=-2|off`, `OLLAMA_INKLING_THINK_MARKERS=paper|paper+line` (server env).
+
+**A scratch test server (separate port, its own watchdog; check free RAM first: ~2.5 GB + budget + 2.5 GB margin)**
 ```
 zsh runs/guarded_serve.sh 11502 1500 threshold runs/serve.log     # port, expert budget MB, mode, log
 OLLAMA_HOST=127.0.0.1:11502 ./ollama run inkling2-mini:oq25e      # in another terminal
@@ -66,21 +88,17 @@ python3 -I runs/trace_tools.py simulate runs/trace-eval.bin --calib runs/trace-c
 
 ## Next steps
 
-1. **Finish the tiered-KV checks**: pinned vs unpinned on `runs/chat_eval.jsonl` (~12 min, reference saved):
-   ```
-   runs/inkling-kld -model inkling2-mini:oq25e -chat runs/chat_eval.jsonl -score-role assistant -kv tiered \
-     -kv-pin none,system+user -kv-recent 256 -kv-q8 512 -kv-q4 1024 -kv-floor 4 -budget-mb 1200 -out runs/kld-chat-pin
-   ```
-   then the 32K needle test (`python3 -I runs/needle.py --floors 4,3 --budget-mb 1500`; needs ~9 GB free).
-   If both pass, turn tiered KV on by default with floor 4.
-2. **Bigger expert budget**: measure 3-5 GB budgets with apps closed (the largest remaining speed lever).
-3. **Thinking-only penalties** (hesitation tokens inside thinking blocks) and **MTP drafting**
-   (`mtp.safetensors` is not imported yet; the drafter must be added to the manifest first).
-4. **Long-prefill speed**: prefill re-reads non-resident experts every chunk; a layer-major prefill or keeping
+1. **Demo project** in the studio with Inkling as the agent (set aside for another session).
+2. **Bigger expert budget**: measure 3-5 GB budgets with apps closed. It is the largest remaining speed lever,
+   and it is also what MTP needs to pay off.
+3. **Tiered KV on by default?** The 8K perplexity gate and the pinning check pass; the 32K needle test was skipped
+   (needs ~9 GB free: `python3 -I runs/needle.py --floors 4,3 --budget-mb 1500`). Until then: `KV=tiered install/install.sh`.
+4. **Expert-aware MTP**: verify cost grows with the experts the draft rows add; limiting the draft to rows whose
+   experts are mostly resident, or prefetching for the draft rows, could make speculation pay at small budgets.
+5. **Long-prefill speed**: prefill re-reads non-resident experts every chunk; a layer-major prefill or keeping
    prefill-hot experts longer would cut that.
-5. **Install** the fork as the Ollama on port 11434 (LaunchAgent, stock Ollama's server and auto-update off;
-   with an uninstall script). Persistent change: ask first.
-6. **qwenara studio** entry (`serve-inkling-ollama.sh`, models.json entries for fast/exact).
+6. **Penalty tuning**: a larger marker set from Inkling's own thinking traces (synthetic prompts), and a
+   per-request switch (the studio's per-chat "bias" toggle has no effect on Inkling yet).
 7. Ideas parked: HOBBIT-style low-bit fallback experts for dropped routes (only for a subset: all experts at
    1-bit would be ~4.8 GB), speculative slot writes for prefetch, relevance-aware KV demotion (phase 3).
 
@@ -89,4 +107,6 @@ python3 -I runs/trace_tools.py simulate runs/trace-eval.bin --calib runs/trace-c
   chunks and are slower.
 - The RAM gate keeps a 2.5 GB margin; with usual apps open it allows only ~1.2-1.5 GB of experts.
 - Tiered KV caches issue no snapshots, so cross-slot prefix reuse recomputes.
-- `inkling2-mini:oq25e` is in the real Ollama store; stock Ollama 0.40.15 lists it but cannot run it.
+- The Inkling tags are in the real Ollama store; stock Ollama 0.40.15 lists them but cannot run them (use port 11435).
+- Inkling writes a hidden thinking segment even with think=false, so think-off answers are slow to start.
+- The installed service has no RAM gate; the studio launcher does (`--preflight-json`).

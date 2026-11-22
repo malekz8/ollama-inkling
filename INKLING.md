@@ -281,6 +281,9 @@ context, recall per needle, bf16 then tiered per floor (`--self-test` checks the
   plus line-start forms Wait, Hmm, Hmmm, Actually, Maybe, Perhaps: 46 tokens at -2.
 - Env: `OLLAMA_INKLING_THINK_BIAS` (default -2; `off`/0 disables), `OLLAMA_INKLING_THINK_MARKERS=paper|paper+line`.
   No per-request switch (the studio's `think_bias` field is ignored by the shim).
+- Real weights: markers per 100 thinking words 2.31 -> 1.43 (trains), 3.95 -> 2.37 (code, which also finished in
+  425 tokens instead of hitting the 1000 cap), no change on a puzzle whose wording is full of marker words; answers
+  outside thinking byte-identical (`runs/raw_identity.sh`). Inkling thinks even with think=false (hidden segment).
 - Tests: `mlxrunner/sample/think_test.go` (prompt gate, sampled transitions, draft-chain rows with and without
   history, Commit, Free, off), `think_bias_test.go` (real Inkling tokenizer when present, env parsing).
 
@@ -292,6 +295,8 @@ the block speculation path (`dflash.go`, `speculate*.go`); only the import was m
 `~/prune-runs/inkling/Modelfile.mtp` (`FROM inkling2-mini:oq25e`, `DRAFT <dir>`, RENDERER/PARSER inkling2) ->
 tag `inkling2-mini:oq25e-mtp` (54 draft tensors, bf16, 0.64 GB new blobs; the target is not re-imported). The
 CLI must run from the repo root (it looks for the MLX dylibs under ./build/lib/ollama).
+Result (runs/NOTES-sweeps.md): works (acceptance ~0.5, first token ~0.78) but only +3% decode at a 1.2 GB budget,
+because every extra verify row pulls more experts off the SSD (verify cost 123 ms -> 204 ms for one draft).
 
 ## Install beside stock Ollama (2026-11-21)
 `install/install.sh`: copies the binary and build/lib/ollama to `~/.local/ollama-inkling/`, LaunchAgent
