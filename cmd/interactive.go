@@ -36,6 +36,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 		fmt.Fprintln(os.Stderr, "Available Commands:")
 		fmt.Fprintln(os.Stderr, "  /set            Set session variables")
 		fmt.Fprintln(os.Stderr, "  /show           Show model information")
+		fmt.Fprintln(os.Stderr, "  /settings       Show every session, model and server setting")
 		fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
 		fmt.Fprintln(os.Stderr, "  /save <model>   Save your current session")
 		fmt.Fprintln(os.Stderr, "  /clear          Clear session context")
@@ -306,6 +307,17 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 			fmt.Println("Cleared session context")
 			continue
+		case line == "/settings" || strings.HasPrefix(line, "/settings "):
+			args := strings.Fields(line)
+			verbose, _ := cmd.Flags().GetBool("verbose")
+			group := ""
+			if len(args) > 1 {
+				group = args[1]
+			}
+			if err := showSettings(cmd.Context(), os.Stdout, opts, verbose, group); err != nil {
+				fmt.Println("error: couldn't connect to ollama server")
+				return err
+			}
 		case strings.HasPrefix(line, "/set"):
 			args := strings.Fields(line)
 			if len(args) > 1 {

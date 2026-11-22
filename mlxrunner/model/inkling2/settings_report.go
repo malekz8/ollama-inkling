@@ -1,0 +1,261 @@
+package inkling2
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/mlxrunner/cache"
+)
+
+// Settings reports every OLLAMA_INKLING_* setting as this process would apply
+// it at the next model load. Values come from the runner's own parsers, so
+// the report cannot drift from what a load does. params are the model's
+// Modelfile parameters (nil when unknown); only expert_mode reads them.
+func Settings(params map[string]any) []api.InklingSetting {
+	var out []*api.InklingSetting // pointers: rows are amended after later rows are added
+	add := func(group, env, value, def, help string) *api.InklingSetting {
+		src := "default"
+		if envSet(env) {
+			src = "env"
+		}
+		out = append(out, &api.InklingSetting{Group: group, Name: env, Value: value, Default: def, Source: src, Help: help})
+		return out[len(out)-1]
+	}
+
+	// --- SSD expert cache ---------------------------------------------------
+	def := defaultExpertCacheConfig()
+	cfg, enabled, cfgErr := loadExpertCacheConfig(params)
+	// Experts rows: after a parse error the config is partial, so a set
+	// variable shows its raw value and the failing one carries the error.
+	expert := func(group, env, value, def, help string) *api.InklingSetting {
+		if cfgErr != nil && envSet(env) {
+			value = os.Getenv(env)
+		}
+		s := add(group, env, value, def, help)
+		if cfgErr != nil && strings.Contains(cfgErr.Error(), env) {
+			s.Error = cfgErr.Error()
+		}
+		return s
+	}
+	const ex, pf = "experts", "prefetch"
+	off := func(s string) string {
+		if s == "" {
+			return "off"
+		}
+		return s
+	}
+
+	budget := expert(ex, envExpertBudget, "off", "off", "RAM for resident expert slots (MB); off loads every expert")
+	if cfg.BudgetBytes > 0 {
+		budget.Value = formatMB(cfg.BudgetBytes)
+		if !envSet(envExpertBudget) {
+			budget.Source = "plan"
+		}
+	}
+	noCache := ""
+	if !enabled {
+		noCache = "the SSD expert cache is off (no budget)"
+	}
+
+	mode := expert(ex, envExpertMode, cfg.Mode.String(), "threshold", "threshold, exact or fast; overrides the tag's expert_mode")
+	if _, ok := params[expertModeParameter].(string); ok && !envSet(envExpertMode) {
+		mode.Source = "model"
+	}
+	if cfgErr != nil && strings.Contains(cfgErr.Error(), expertModeParameter) {
+		mode.Error = cfgErr.Error()
+	}
+	mode.Unused = noCache
+
+	planPath, planDefault := os.Getenv(envExpertPlan), "~/.ollama/inkling/plan.json"
+	if planPath == "" {
+		planPath = planDefault
+	} else if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(planPath, home+string(filepath.Separator)) {
+		planPath = "~" + planPath[len(home):]
+	}
+	planHelp := "per-layer slot plan (JSON); not found"
+	if cfg.Plan != nil {
+		planHelp = "per-layer slot plan (JSON); loaded"
+	}
+	expert(ex, envExpertPlan, planPath, planDefault, planHelp).Unused = noCache
+
+	unless := func(reason string, cond bool) string {
+		if noCache != "" {
+			return noCache
+		}
+		if cond {
+			return reason
+		}
+		return ""
+	}
+	notThreshold := unless("expert mode is "+cfg.Mode.String(), cfg.Mode != expertModeThreshold)
+	expert(ex, envThresholdRule, cfg.Threshold.Rule.String(), def.Threshold.Rule.String(), "threshold rule: weight, mass or rank").Unused = notThreshold
+	expert(ex, envThreshold, strconv.FormatFloat(cfg.Threshold.Tau, 'g', -1, 64), strconv.FormatFloat(def.Threshold.Tau, 'g', -1, 64),
+		"read a missing expert at or above this routing weight (lower: more exact, slower)").Unused = notThreshold
+	expert(ex, envThresholdRenorm, onOff(cfg.Threshold.Renorm), onOff(def.Threshold.Renorm), "1 rescales the kept weights of a token with dropped experts").Unused = notThreshold
+
+	notFast := unless("expert mode is "+cfg.Mode.String(), cfg.Mode != expertModeFast)
+	expert(ex, envFastPolicy, cfg.FastPolicy.String(), def.FastPolicy.String(), "fast mode, missing expert: substitute, drop or drop-renorm").Unused = notFast
+	expert(ex, envExpertFastTokens, strconv.Itoa(cfg.FastTokens), strconv.Itoa(def.FastTokens), "fast mode: forwards of at most this many tokens use resident experts only").Unused = notFast
+
+	expert(ex, envExpertReaders, strconv.Itoa(cfg.Readers), strconv.Itoa(def.Readers), "threads reading experts from the SSD").Unused = noCache
+	expert(ex, envExpertPromote, strconv.Itoa(cfg.Promote), strconv.Itoa(def.Promote), "expert reads started per token").Unused = noCache
+
+	noPrefetch := unless("expert mode is fast", cfg.Mode == expertModeFast)
+	if noPrefetch == "" && cfg.Prefetch.Predictor == prefetchOff {
+		noPrefetch = "prefetch is off"
+	}
+	expert(pf, envPrefetch, cfg.Prefetch.Predictor.String(), def.Prefetch.Predictor.String(), "preload the next visit's experts: off, router, cooc or both").Unused = unless("expert mode is fast", cfg.Mode == expertModeFast)
+	expert(pf, envPrefetchN, strconv.Itoa(cfg.Prefetch.N), strconv.Itoa(def.Prefetch.N), "experts preloaded per visit").Unused = noPrefetch
+	expert(pf, envPrefetchDepth, strconv.Itoa(cfg.Prefetch.Depth), strconv.Itoa(def.Prefetch.Depth), "visits ahead to predict").Unused = noPrefetch
+	expert(pf, envPrefetchMB, formatMB(cfg.Prefetch.PoolBytes), formatMB(def.Prefetch.PoolBytes), "RAM for preloaded experts").Unused = noPrefetch
+	coocUnused := noPrefetch
+	if coocUnused == "" && cfg.Prefetch.Predictor == prefetchRouter {
+		coocUnused = "prefetch is router"
+	}
+	expert(pf, envPrefetchCooc, off(cfg.Prefetch.CoocPath), "off", "co-occurrence warm start (runs/trace_tools.py cooc)").Unused = coocUnused
+
+	// --- KV cache -----------------------------------------------------------
+	const kv = "kv cache"
+	tiers, tierErr := loadKVTiers()
+	ts, tsErr := kvTierSettings()
+	if tierErr == nil && tiers == nil {
+		tsErr = nil // bf16 does not validate the tier thresholds
+	}
+	dt := cache.DefaultTierConfig()
+	kvMode := add(kv, envKV, "bf16", "bf16", "bf16 or tiered (older tokens of the global layers stored at 8/4 bits)")
+	if tiers != nil {
+		kvMode.Value = "tiered"
+	}
+	notTiered := ""
+	if tiers == nil {
+		notTiered = "KV is bf16"
+	}
+	for _, f := range []struct {
+		env       string
+		val, dflt int
+		help      string
+	}{
+		{envKVRecent, ts.Recent, dt.Recent, "newest tokens kept bf16"},
+		{envKVQ8, ts.Q8, dt.Q8, "tokens younger than this are 8-bit"},
+		{envKVQ4, ts.Q4, dt.Q4, "tokens younger than this are 4-bit; older ones use the floor"},
+		{envKVFloor, ts.FloorBits, dt.FloorBits, "bits of the oldest tokens: 4, 3 or 2"},
+		{envKVBlock, ts.Block, dt.Block, "demotion block (tokens)"},
+		{envKVGroup, ts.GroupSize, dt.GroupSize, "quantization group along head_dim"},
+	} {
+		s := add(kv, f.env, strconv.Itoa(f.val), strconv.Itoa(f.dflt), f.help)
+		s.Unused = notTiered
+		if err := firstErr(tierErr, tsErr); err != nil && strings.Contains(err.Error(), f.env) {
+			s.Value, s.Error = os.Getenv(f.env), err.Error()
+		}
+	}
+	if tierErr != nil && strings.Contains(tierErr.Error(), envKV+"=") {
+		kvMode.Value, kvMode.Error = os.Getenv(envKV), tierErr.Error()
+	} else if tsErr != nil && !strings.Contains(tsErr.Error(), "OLLAMA_INKLING_KV_") {
+		kvMode.Value, kvMode.Error = os.Getenv(envKV), tsErr.Error() // Validate: the thresholds disagree
+	}
+
+	pin, pinErr := KVPinFromEnv()
+	pinRoles, pinMax := "none", strconv.Itoa(pin.Max)
+	if pin.Enabled() {
+		pinRoles, _, _ = strings.Cut(pin.String(), ":")
+		pinRoles = strings.ReplaceAll(pinRoles, "+", ",")
+	}
+	p1 := add(kv, envKVPin, pinRoles, "system,user", "messages kept bf16: any of system, user, tool, or none")
+	p2 := add(kv, envKVPinMax, pinMax, strconv.Itoa(DefaultKVPinMax), "pinned tokens per sequence before the oldest may be demoted (0: no cap)")
+	p1.Unused, p2.Unused = notTiered, notTiered
+	if pinErr != nil {
+		if strings.Contains(pinErr.Error(), envKVPinMax) {
+			p2.Value, p2.Error = os.Getenv(envKVPinMax), pinErr.Error()
+		} else {
+			p1.Value, p1.Error = os.Getenv(envKVPin), pinErr.Error()
+		}
+	}
+
+	// --- thinking -----------------------------------------------------------
+	const th = "thinking"
+	tb, tbErr := thinkBiasFromEnv()
+	bias := add(th, envThinkBias, formatBias(tb.Bias), formatBias(DefaultThinkBias), "logit bias on hesitation words while thinking; off or 0 disables")
+	markers := "paper+line"
+	if !tb.LineStart {
+		markers = "paper"
+	}
+	mk := add(th, envThinkMarkers, markers, "paper+line", "penalized words: paper, or paper+line (adds line-start Wait, Hmm, ...)")
+	if tb.Bias == 0 {
+		mk.Unused = "think bias is off"
+	}
+	if tbErr != nil {
+		if strings.Contains(tbErr.Error(), envThinkMarkers) {
+			mk.Value, mk.Error = os.Getenv(envThinkMarkers), tbErr.Error()
+		} else {
+			bias.Value, bias.Error = os.Getenv(envThinkBias), tbErr.Error()
+		}
+	}
+
+	// --- memory and debugging -----------------------------------------------
+	const mem, dbg = "memory", "debug"
+	add(mem, envMLXCacheMB, strconv.Itoa(mlxCacheLimitMB())+" MB", strconv.Itoa(defaultMLXCacheMB)+" MB", "cap on MLX's reusable buffer pool").Unused = noCache
+	add(mem, envPrefillScratch, formatMB(prefillScratchBytes()), formatMB(DefaultChunkScratchBytes), "attention scratch per prefill chunk (smaller: smaller chunks)")
+	expert(dbg, envRouteLog, off(cfg.RouteLog), "off", "append routing counts as JSON lines to this file").Unused = noCache
+	every := ""
+	if noCache == "" && cfg.RouteLog == "" {
+		every = "no route log"
+	}
+	expert(dbg, envRouteLogEvery, strconv.Itoa(cfg.RouteLogEvery), strconv.Itoa(def.RouteLogEvery), "tokens between route log lines").Unused = firstNonEmpty(noCache, every)
+	expert(dbg, envRouteTrace, off(cfg.RouteTrace), "off", "binary routing trace file").Unused = noCache
+	add(dbg, envMemLog, onOff(memLog), "off", "1 logs memory per forward")
+	rows := make([]api.InklingSetting, len(out))
+	for i, s := range out {
+		rows[i] = *s
+	}
+	return rows
+}
+
+const (
+	envPrefillScratch = "OLLAMA_INKLING_PREFILL_SCRATCH_MB"
+	envMemLog         = "OLLAMA_INKLING_MEMLOG"
+)
+
+func envSet(name string) bool { return strings.TrimSpace(os.Getenv(name)) != "" }
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+func formatMB(bytes int64) string {
+	if bytes%(1<<20) == 0 && bytes%1e6 != 0 {
+		return strconv.FormatInt(bytes>>20, 10) + " MiB"
+	}
+	return strconv.FormatFloat(float64(bytes)/1e6, 'g', -1, 64) + " MB"
+}
+
+func formatBias(b float32) string {
+	if b == 0 {
+		return "off"
+	}
+	return fmt.Sprint(b)
+}
+
+func firstErr(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, v := range s {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

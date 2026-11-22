@@ -48,6 +48,9 @@ OLLAMA_HOST=127.0.0.1:11435 ~/.local/ollama-inkling/bin/ollama run inkling2-mini
 It has a fixed 2.5 GB expert budget (since 2026-11-22; was 1.5) and no RAM gate of its own (its watchdog stops the model runner after 5 s of
 critical pressure), so check free RAM (~6 GB needed) before a long session. Log: `~/Library/Logs/ollama-inkling.log`.
 Settings: re-run `install/install.sh` with `BUDGET_MB=`, `CTX=`, `KV=tiered`, `PORT=`; remove with `install/uninstall.sh`.
+In the chat, `/settings` lists every session, model and service setting (each `OLLAMA_INKLING_*` variable with its
+effective value, default, source and whether the current setup uses it); `/settings kv` shows one group. Over HTTP:
+`curl -s 127.0.0.1:11435/api/inkling/settings` (or POST `{"model": "inkling2-mini:oq25e"}`).
 
 **In qwenara studio** (the author's local agent UI, not in this repo): `MODEL=inkling2-mini ./start.sh`, or pick "Inkling-2-Mini" in the
 model picker (mode threshold, mtp or exact). Shim tests: `python3 -I -m unittest discover -s tests -p 'test_inkling_shim.py'`.

@@ -385,4 +385,4 @@ func selectMessage(inputs *mlx.Array, index int) *mlx.Array {
 
 // memLog (OLLAMA_INKLING_MEMLOG=1) evaluates each visit of a multi-token
 // forward and logs MLX memory, to find prefill memory growth.
-var memLog = os.Getenv("OLLAMA_INKLING_MEMLOG") == "1"
+var memLog = os.Getenv(envMemLog) == "1"

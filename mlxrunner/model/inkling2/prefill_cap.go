@@ -22,7 +22,7 @@ func (m *targetModel) PrefillChunkCap(offset int) int {
 }
 
 func prefillScratchBytes() int64 {
-	if v, err := strconv.Atoi(os.Getenv("OLLAMA_INKLING_PREFILL_SCRATCH_MB")); err == nil && v > 0 {
+	if v, err := strconv.Atoi(os.Getenv(envPrefillScratch)); err == nil && v > 0 {
 		return int64(v) << 20
 	}
 	return DefaultChunkScratchBytes

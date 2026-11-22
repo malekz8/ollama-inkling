@@ -306,6 +306,16 @@ one slot, keep-alive 5m, no prune; options `PORT BUDGET_MB CTX KV=tiered`. Same 
 (`~/.ollama/models`); Ollama.app on 11434 untouched. `install/uninstall.sh` removes the agent and the copy (keeps
 models). Re-run install.sh after rebuilding.
 
+## Settings report (2026-11-22)
+`GET /api/inkling/settings[?model=name]` or `POST {"model": name}` returns every `OLLAMA_INKLING_*` setting plus the
+service's own (`OLLAMA_HOST`, `_CONTEXT_LENGTH`, `_KEEP_ALIVE`, `_NUM_PARALLEL`, `_MAX_LOADED_MODELS`, `_LOAD_TIMEOUT`,
+`_MODELS`, `_NOPRUNE`) as the server process would apply them at the next load: value, default, source (env, model,
+plan, default), why the current setup ignores it, and parse errors (the load would fail). Values come from the runner's
+own parsers (`inkling2.Settings`, `settings_report.go`), so they cannot drift; the test fails if a variable is missing.
+`ollama run` gets `/settings [group]` (`cmd/inkling_settings.go`): session (think, verbose, keepalive, system,
+`/set parameter` values), the Modelfile parameters, the loaded model (size, context, unload time), then the server's
+groups. A stock server answers 404 and the command says so.
+
 ## qwenara studio entry (2026-11-21; the author's local coding-agent UI, not in this repo)
 `qwenara-studio/serve-inkling-ollama.sh --mode threshold|mtp|exact` (tags oq25e / oq25e-mtp / oq25e-exact): RAM
 preflight like the other launchers (`--preflight-json`), loads the tag in the service, writes `.server.json`, runs

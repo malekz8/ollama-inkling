@@ -171,10 +171,7 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, c textConfig) *ex
 	// Every slot fill allocates host-to-GPU buffers. Without a cap the
 	// allocator keeps the freed buffers, and over a long run they pushed macOS
 	// to critical memory pressure. Cap the pool (OLLAMA_INKLING_MLX_CACHE_MB).
-	limit := 512
-	if v, err := strconv.Atoi(os.Getenv(envMLXCacheMB)); err == nil && v >= 0 {
-		limit = v
-	}
+	limit := mlxCacheLimitMB()
 	previous := mlx.SetCacheLimit(limit * 1 << 20)
 	slog.Info("Inkling2 capped the MLX buffer cache", "mb", limit, "previous_mb", previous>>20)
 	if cfg.RouteLog != "" {
@@ -744,4 +741,15 @@ func (l *routeLog) flush() error {
 		return err
 	}
 	return f.Close()
+}
+
+// defaultMLXCacheMB caps MLX's buffer cache while the expert cache runs.
+const defaultMLXCacheMB = 512
+
+// mlxCacheLimitMB is OLLAMA_INKLING_MLX_CACHE_MB, else defaultMLXCacheMB.
+func mlxCacheLimitMB() int {
+	if v, err := strconv.Atoi(os.Getenv(envMLXCacheMB)); err == nil && v >= 0 {
+		return v
+	}
+	return defaultMLXCacheMB
 }
