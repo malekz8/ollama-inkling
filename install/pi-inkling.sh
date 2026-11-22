@@ -1,0 +1,70 @@
+#!/bin/zsh
+# Run the Pi coding agent on Inkling-2-Mini (the fork's service on 127.0.0.1:11435) inside a macOS sandbox.
+#
+#   cd ~/code/myproject && ~/path/to/ollama-inkling/install/pi-inkling.sh          # interactive
+#   pi-inkling.sh -p "add a --verbose flag to main.py"                               # one-shot; args go to pi
+#   MODEL=inkling2-mini:oq25e-mtp pi-inkling.sh                                      # another tag
+#
+# Pi gets its own config dir (~/.pi/inkling), so your normal ~/.pi/agent setup and keys are untouched.
+# Sandbox (sandbox-exec): writes only to the current folder, ~/.pi/inkling and temp dirs; network only to
+# localhost (no internet: no web tools, no npm installs); reads of keys and credentials are denied (~/.ssh,
+# ~/.aws, ~/.gnupg, ~/.pi/agent, ~/.config, Keychains, browser profiles, ~/.ollama). Everything else stays
+# readable so Pi can use your tools (git, python, node...). SANDBOX=0 runs without it.
+set -euo pipefail
+project="$PWD"
+model="${MODEL:-inkling2-mini:oq25e}"
+host="${INKLING_HOST:-127.0.0.1:11435}"
+dir="$HOME/.pi/inkling"
+command -v pi >/dev/null || { echo "pi not found: npm install -g @earendil-works/pi-coding-agent" >&2; exit 1; }
+curl -sf "http://$host/api/version" >/dev/null || { echo "the Inkling service is not running on $host (install/install.sh)" >&2; exit 1; }
+[[ "$project" == "$HOME" || "$project" == "/" ]] && { echo "run this from a project folder, not $project" >&2; exit 1; }
+
+mkdir -p "$dir"
+/usr/bin/python3 -I - "$dir/models.json" "$host" "$model" <<'EOF'
+import json, sys
+path, host, model = sys.argv[1:]
+ids = ["inkling2-mini:oq25e", "inkling2-mini:oq25e-mtp", "inkling2-mini:oq25e-exact"]
+if model not in ids:
+    ids.append(model)
+json.dump({"providers": {"inkling": {
+    "api": "openai-completions", "baseUrl": f"http://{host}/v1", "apiKey": "ollama",
+    "models": [{"id": i, "contextWindow": 32768, "input": ["text"], "reasoning": True} for i in ids]}}},
+    open(path, "w"), indent=2)
+EOF
+
+args=(--provider inkling --model "$model" "$@")
+export PI_CODING_AGENT_DIR="$dir" PI_OFFLINE=1 PI_TELEMETRY=0
+if [[ "${SANDBOX:-1}" == 0 ]]; then
+  exec pi "${args[@]}"
+fi
+
+profile="$dir/sandbox.sb"
+cat > "$profile" <<'SB'
+(version 1)
+(allow default)
+; writes: the project, Pi's own dir, temp dirs and devices only
+(deny file-write*)
+(allow file-write*
+  (subpath (param "PROJECT"))
+  (subpath (param "PIDIR"))
+  (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))
+; no reading of keys, tokens and other apps' data
+(deny file-read*
+  (subpath (string-append (param "HOME") "/.ssh"))
+  (subpath (string-append (param "HOME") "/.aws"))
+  (subpath (string-append (param "HOME") "/.gnupg"))
+  (subpath (string-append (param "HOME") "/.pi/agent"))
+  (subpath (string-append (param "HOME") "/.config"))
+  (subpath (string-append (param "HOME") "/.ollama"))
+  (subpath (string-append (param "HOME") "/.claude"))
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/Google"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/Firefox"))
+  (subpath (string-append (param "HOME") "/Library/Safari"))
+  (subpath (string-append (param "HOME") "/Library/Messages"))
+  (subpath (string-append (param "HOME") "/Library/Mail")))
+; network: localhost only
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*") (remote unix-socket))
+SB
+exec /usr/bin/sandbox-exec -f "$profile" -D PROJECT="$project" -D PIDIR="$dir" -D HOME="$HOME" pi "${args[@]}"

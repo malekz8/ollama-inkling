@@ -61,7 +61,16 @@ $([[ -n "$kv" ]] && echo "    <key>OLLAMA_INKLING_KV</key><string>$kv</string>")
 </plist>
 PLIST
 
-launchctl bootstrap "gui/$UID" "$plist"
+# bootout returns before the old job is gone; bootstrapping too early fails with "5: Input/output error"
+for i in {1..20}; do
+  launchctl print "gui/$UID/$label" >/dev/null 2>&1 || break
+  sleep 0.5
+done
+for i in 1 2 3; do
+  launchctl bootstrap "gui/$UID" "$plist" && break
+  [[ $i == 3 ]] && { echo "launchctl bootstrap failed; see ~/Library/Logs/ollama-inkling.log" >&2; exit 1; }
+  sleep 1
+done
 for i in {1..40}; do
   curl -sf "http://127.0.0.1:$port/api/version" >/dev/null && break
   sleep 0.5
