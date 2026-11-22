@@ -93,8 +93,9 @@ func (c TierConfig) TokenBytes(bits, heads, headDim int) int64 {
 	return int64(2 * heads * (headDim*bits/8 + 2*2*headDim/c.GroupSize))
 }
 
-// tieredRun is a quantized range [start, end) of keys and values: packed
-// weights, scales and biases of shape [1, heads, end-start, ...].
+// tieredRun is a range [start, end) of keys and values: quantized (packed
+// weights, scales and biases of shape [1, heads, end-start, ...]) or, for
+// bits 16, pinned tokens kept bf16 (k[0], v[0] only).
 type tieredRun struct {
 	start, end, bits int
 	k, v             [3]*mlx.Array
@@ -102,7 +103,13 @@ type tieredRun struct {
 }
 
 func (r *tieredRun) arrays() []*mlx.Array {
-	return []*mlx.Array{r.k[0], r.k[1], r.k[2], r.v[0], r.v[1], r.v[2]}
+	var out []*mlx.Array
+	for _, a := range []*mlx.Array{r.k[0], r.k[1], r.k[2], r.v[0], r.v[1], r.v[2]} {
+		if a != nil {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func (r *tieredRun) bytes() int64 {
@@ -118,8 +125,10 @@ func (r *tieredRun) close() { r.scope.Close() }
 // slice returns the run's arrays for positions [lo, hi) (views).
 func (r *tieredRun) slice(lo, hi int) (k, v [3]*mlx.Array) {
 	for i := range 3 {
-		k[i] = sliceTokens(r.k[i], lo-r.start, hi-r.start)
-		v[i] = sliceTokens(r.v[i], lo-r.start, hi-r.start)
+		if r.k[i] != nil {
+			k[i] = sliceTokens(r.k[i], lo-r.start, hi-r.start)
+			v[i] = sliceTokens(r.v[i], lo-r.start, hi-r.start)
+		}
 	}
 	return k, v
 }
@@ -149,6 +158,11 @@ func sliceTokens(a *mlx.Array, lo, hi int) *mlx.Array {
 // from its dequantized values (q8 -> q4 -> floor), which adds the higher
 // tier's rounding to the lower tier's.
 //
+// Pinned positions (SetPins: the system and user messages of a chat) stay
+// bf16 whatever their age: demotion splits at pin boundaries, so a pinned
+// range older than the tail becomes a bf16 run between the quantized ones,
+// while its unpinned neighbours in the same block are demoted as usual.
+//
 // A rewind below the bf16 tail truncates the quantized runs but does not
 // return tokens to a higher precision: tiers only move down. Snapshots are
 // not supported (Snapshot and TakeSnapshots return nil), so the prefix cache
@@ -170,18 +184,29 @@ type TieredKVCache struct {
 
 	snapshots pendingSnapshots
 	stats     TierStats
+
+	// pins, when set, is the sequence's pinned positions, shared with its
+	// other tiered caches.
+	pins *Pins
 }
 
 // TierStats counts demotion work since the cache was created.
 type TierStats struct {
 	// Quantized counts tokens quantized from bf16, Requantized tokens moved
-	// from one quantized tier to a lower one.
-	Quantized, Requantized int
+	// from one quantized tier to a lower one, Pinned tokens that left the
+	// bf16 tail but stayed bf16 (pinned).
+	Quantized, Requantized, Pinned int
 }
 
 func NewTieredKVCache(cfg TierConfig) *TieredKVCache {
 	return &TieredKVCache{cfg: cfg, step: 256, scope: mlx.NewScope()}
 }
+
+// SetPins attaches the sequence's pin set (nil: no pins).
+func (c *TieredKVCache) SetPins(p *Pins) { c.pins = p }
+
+// Pins returns the attached pin set, nil if none.
+func (c *TieredKVCache) Pins() *Pins { return c.pins }
 
 // Config returns the cache's tier settings.
 func (c *TieredKVCache) Config() TierConfig { return c.cfg }
@@ -274,7 +299,11 @@ func (c *TieredKVCache) history() *nn.KVHistory {
 	return nn.NewKVHistory(mlx.Concatenate(ks, 2), mlx.Concatenate(vs, 2), nil)
 }
 
+// dequantize returns a run's bf16 values (bits 16: the stored array).
 func (c *TieredKVCache) dequantize(q [3]*mlx.Array, bits int) *mlx.Array {
+	if bits >= 16 {
+		return q[0]
+	}
 	return mlx.Dequantize(q[0], q[1], q[2], c.cfg.GroupSize, bits, "affine", nil).AsType(c.dtype)
 }
 
@@ -292,15 +321,16 @@ type piece struct {
 }
 
 // demote brings every token to min(its precision, the tier of its age at
-// the current offset).
+// the current offset); pinned tokens target bf16 (16).
 func (c *TieredKVCache) demote() {
 	if c.offset == 0 {
 		return
 	}
 	q8Cut, q4Cut, floorCut := c.cfg.cuts(c.offset)
 	zones := []struct{ end, bits int }{{floorCut, c.cfg.FloorBits}, {q4Cut, 4}, {q8Cut, 8}}
-	// target is the tier bits of position p (16 at or after q8Cut).
-	target := func(p int) (bits, zoneEnd int) {
+	// tier is the age tier of position p (16 at or after q8Cut) and the end
+	// of its zone. Tiers rise with p.
+	tier := func(p int) (bits, zoneEnd int) {
 		for _, z := range zones {
 			if p < z.end {
 				return z.bits, z.end
@@ -308,12 +338,36 @@ func (c *TieredKVCache) demote() {
 		}
 		return 16, c.offset
 	}
+	// target is the bits of position p and the end of the range from p
+	// with the same tier and pin status.
+	target := func(p int) (bits, end int) {
+		bits, end = tier(p)
+		if bits < 16 && c.pins != nil {
+			pinned, pe := c.pins.Run(p, end)
+			if pinned {
+				return 16, pe
+			}
+			end = pe
+		}
+		return bits, end
+	}
+	// lowest is the smallest target in [lo, hi): the tier of its first
+	// unpinned position, as tiers rise with position.
+	lowest := func(lo, hi int) int {
+		for p := lo; p < hi; {
+			bits, end := target(p)
+			if bits < 16 {
+				return bits
+			}
+			p = end
+		}
+		return 16
+	}
 
 	work := c.tailStart < q8Cut
 	for _, r := range c.runs {
-		if b, _ := target(r.start); b < r.bits {
+		if !work && r.bits > c.cfg.FloorBits && lowest(r.start, r.end) < r.bits {
 			work = true
-			break
 		}
 	}
 	if !work {
@@ -322,7 +376,7 @@ func (c *TieredKVCache) demote() {
 
 	var pieces []piece
 	for _, r := range c.runs {
-		if b, _ := target(r.start); b >= r.bits {
+		if r.bits <= c.cfg.FloorBits || lowest(r.start, r.end) >= r.bits {
 			pieces = append(pieces, piece{start: r.start, end: r.end, bits: r.bits, run: r})
 			continue
 		}
@@ -330,22 +384,25 @@ func (c *TieredKVCache) demote() {
 			b, zoneEnd := target(p)
 			b = min(b, r.bits)
 			end := min(zoneEnd, r.end)
-			if b < r.bits {
-				// Requantize from the dequantized run: the only copy left.
-				for end < r.end {
-					if nb, ze := target(end); min(nb, r.bits) == b {
-						end = min(ze, r.end)
-					} else {
-						break
-					}
+			for end < r.end {
+				nb, ze := target(end)
+				if min(nb, r.bits) != b {
+					break
 				}
-				k, v := r.slice(p, end)
+				end = min(ze, r.end)
+			}
+			k, v := r.slice(p, end)
+			if b < r.bits {
+				// Requantize from the run (dequantized, or bf16 for a pinned
+				// run past the pin budget): the only copy left.
 				pieces = append(pieces, piece{start: p, end: end, bits: b,
 					k: c.quantize(c.dequantize(k, r.bits), b), v: c.quantize(c.dequantize(v, r.bits), b)})
-				c.stats.Requantized += end - p
+				if r.bits == 16 {
+					c.stats.Quantized += end - p
+				} else {
+					c.stats.Requantized += end - p
+				}
 			} else {
-				end = r.end
-				k, v := r.slice(p, end)
 				pieces = append(pieces, piece{start: p, end: end, bits: b, k: k, v: v})
 			}
 			p = end
@@ -356,8 +413,13 @@ func (c *TieredKVCache) demote() {
 		end := min(zoneEnd, q8Cut)
 		k := sliceTokens(c.keys, p-c.tailBase, end-c.tailBase)
 		v := sliceTokens(c.values, p-c.tailBase, end-c.tailBase)
-		pieces = append(pieces, piece{start: p, end: end, bits: b, k: c.quantize(k, b), v: c.quantize(v, b)})
-		c.stats.Quantized += end - p
+		if b == 16 {
+			pieces = append(pieces, piece{start: p, end: end, bits: 16, k: [3]*mlx.Array{k}, v: [3]*mlx.Array{v}})
+			c.stats.Pinned += end - p
+		} else {
+			pieces = append(pieces, piece{start: p, end: end, bits: b, k: c.quantize(k, b), v: c.quantize(v, b)})
+			c.stats.Quantized += end - p
+		}
 		p = end
 	}
 	if c.tailStart < q8Cut {
@@ -366,7 +428,7 @@ func (c *TieredKVCache) demote() {
 	}
 
 	// Join neighbours of equal precision so attention dequantizes one run
-	// per tier.
+	// per tier between pinned ranges.
 	var runs []*tieredRun
 	var reused []*tieredRun
 	for i := 0; i < len(pieces); {
@@ -388,11 +450,15 @@ func (c *TieredKVCache) demote() {
 				if p.run != nil {
 					pk, pv = p.run.k[a], p.run.v[a]
 				}
-				ks, vs = append(ks, pk), append(vs, pv)
+				if pk != nil {
+					ks, vs = append(ks, pk), append(vs, pv)
+				}
 			}
-			if len(ks) == 1 {
-				r.k[a], r.v[a] = mlx.Contiguous(ks[0], false), mlx.Contiguous(vs[0], false)
-			} else {
+			switch len(ks) {
+			case 0:
+			case 1:
+				r.k[a], r.v[a] = copyTokens(ks[0]), copyTokens(vs[0])
+			default:
 				r.k[a], r.v[a] = mlx.Concatenate(ks, 2), mlx.Concatenate(vs, 2)
 			}
 		}
@@ -406,6 +472,17 @@ func (c *TieredKVCache) demote() {
 		}
 	}
 	c.runs = runs
+}
+
+// copyTokens makes a run's own copy of a (possibly sliced) array, so a run
+// never keeps the buffer it was cut from alive.
+func copyTokens(a *mlx.Array) *mlx.Array {
+	if a.Dim(0) == 1 && a.Dim(1) == 1 {
+		// A token slice of a single-head buffer is row contiguous, which
+		// Contiguous would return as a view.
+		return mlx.Concatenate([]*mlx.Array{a, sliceTokens(a, 0, 0)}, 2)
+	}
+	return mlx.Contiguous(a, false)
 }
 
 // compactTail drops the demoted head of the bf16 buffer.
@@ -477,6 +554,9 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 	if snapshot != nil || target < 0 || target > c.offset {
 		return false
 	}
+	if c.pins != nil {
+		c.pins.Truncate(target)
+	}
 	if target >= c.tailStart {
 		c.offset = target
 		return true
@@ -493,7 +573,9 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 			k, v := r.slice(r.start, target)
 			cut := &tieredRun{start: r.start, end: target, bits: r.bits, scope: mlx.NewScope()}
 			for a := range 3 {
-				cut.k[a], cut.v[a] = mlx.Contiguous(k[a], false), mlx.Contiguous(v[a], false)
+				if k[a] != nil {
+					cut.k[a], cut.v[a] = copyTokens(k[a]), copyTokens(v[a])
+				}
 			}
 			cut.scope.Attach(cut.arrays()...)
 			mlx.AsyncEval(cut.arrays()...)
@@ -534,6 +616,9 @@ func (c *TieredKVCache) Free() {
 	c.keys, c.values = nil, nil
 	c.offset, c.tailBase, c.tailStart = 0, 0, 0
 	c.snapshots = pendingSnapshots{}
+	if c.pins != nil {
+		c.pins.Truncate(0)
+	}
 }
 
 // Batch lets several requests' tiered caches share a forward; each row
@@ -556,6 +641,14 @@ func (c *TieredKVCache) estimateBytes(tokens int) int64 {
 		if bits == 16 {
 			n += int64(count+c.step) * c.cfg.TokenBytes(16, c.heads, c.headDim)
 		}
+	}
+	if c.pins != nil {
+		// Worst case: the pin budget (or every token) held at bf16.
+		pinned := tokens
+		if m := c.pins.Max(); m > 0 {
+			pinned = min(m, tokens)
+		}
+		n += int64(pinned) * (c.cfg.TokenBytes(16, c.heads, c.headDim) - c.cfg.TokenBytes(c.cfg.FloorBits, c.heads, c.headDim))
 	}
 	return n
 }

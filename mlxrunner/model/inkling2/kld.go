@@ -246,6 +246,11 @@ type TeacherForcedOptions struct {
 	// the rest (at least Prefill) is prefilled unscored in chunks.
 	ScoreLast int
 	ScoreAt   []int
+	// ScoreRanges, when set, are the scored decode-step ranges [from, to)
+	// (ascending, disjoint) of a single document no longer than Context,
+	// e.g. the assistant messages of a chat (-chat); ScoreLast and Prefill
+	// are then ignored.
+	ScoreRanges [][2]int
 	// PrefillChunk is the prefill forward width (0: auto, see
 	// prefillChunk, bounded by ChunkScratchBytes).
 	PrefillChunk      int
@@ -362,7 +367,13 @@ func (o TeacherForcedOptions) hash(vocab int) uint64 {
 	binary.Write(h, binary.LittleEndian, [4]int32{int32(o.Context), int32(o.Prefill), int32(o.TopK), int32(vocab)})
 	// Chunking changes prefill numerics; older references (one prefill
 	// forward up to 2048 tokens, everything scored) keep their hash.
-	if o.ScoreLast > 0 || o.maxPrefill() > 2048 || o.PrefillChunk > 0 {
+	if len(o.ScoreRanges) > 0 {
+		binary.Write(h, binary.LittleEndian, int64(-1))
+		for _, r := range o.ScoreRanges {
+			binary.Write(h, binary.LittleEndian, [2]int64{int64(r[0]), int64(r[1])})
+		}
+	}
+	if o.ScoreLast > 0 || o.maxPrefill() > 2048 || o.PrefillChunk > 0 || len(o.ScoreRanges) > 0 {
 		binary.Write(h, binary.LittleEndian, [2]int64{int64(o.ScoreLast), int64(o.PrefillChunk)})
 		binary.Write(h, binary.LittleEndian, o.ChunkScratchBytes)
 		for _, a := range o.ScoreAt {
@@ -393,6 +404,16 @@ func (o TeacherForcedOptions) windows() []window {
 // at each ScoreAt offset below the window's length and at its end.
 func (o TeacherForcedOptions) scored(w window) [][2]int {
 	n := len(w.ids)
+	if len(o.ScoreRanges) > 0 {
+		var out [][2]int
+		for _, r := range o.ScoreRanges {
+			r[0], r[1] = max(r[0], 0), min(r[1], n)
+			if r[0] < r[1] {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
 	if o.ScoreLast <= 0 {
 		return [][2]int{{o.Prefill, n}}
 	}
@@ -437,6 +458,9 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 	if o.Context < 2 || o.Prefill < 0 || o.Prefill >= o.Context {
 		return fmt.Errorf("want context >= 2 and 0 <= prefill < context")
 	}
+	if len(o.ScoreRanges) > 0 && (len(o.Docs) != 1 || len(o.Docs[0]) > o.Context) {
+		return fmt.Errorf("score ranges need a single document of at most the context (%d tokens)", o.Context)
+	}
 	vocab := t.m.config.UnpaddedVocab
 	k := o.TopK
 	if k <= 0 || k > vocab {
@@ -450,8 +474,8 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 		return errors.New("no positions to score: the documents are shorter than the prefill")
 	}
 
-	loadedKV := t.m.kvTiers
-	defer func() { t.m.kvTiers = loadedKV }()
+	loadedKV, loadedPin := t.m.kvTiers, t.m.kvPin
+	defer func() { t.m.kvTiers, t.m.kvPin = loadedKV, loadedPin }()
 	if !refMatches(o.RefPath, header) {
 		loaded := PrefetchSetting{cfg: t.m.experts.pf.cfg}
 		if err := t.m.SetExpertPrefetch(PrefetchSetting{cfg: prefetchConfig{Predictor: prefetchOff}}); err != nil {
@@ -475,7 +499,7 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 	}
 	kvs := o.KV
 	if len(kvs) == 0 {
-		kvs = []KVSetting{{Tiers: loadedKV}}
+		kvs = []KVSetting{{Tiers: loadedKV, Pin: loadedPin}}
 	}
 	for _, p := range o.Policies {
 		for _, pf := range settings {
@@ -483,7 +507,7 @@ func (t *TeacherForced) Run(o TeacherForcedOptions, emit func(PolicyResult) erro
 				if err := t.m.SetExpertPrefetch(pf); err != nil {
 					return err
 				}
-				if err := t.m.SetKVTiers(kv.Tiers); err != nil {
+				if err := kv.apply(t.m); err != nil {
 					return err
 				}
 				res, err := t.runPolicy(o, header, p)
@@ -545,7 +569,7 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 		cursor, prefilled := 0, 0
 		for _, r := range ranges {
 			if r[0] > cursor {
-				if cursor == 0 && r[0] <= 2048 && o.PrefillChunk == 0 && o.ScoreLast == 0 {
+				if cursor == 0 && r[0] <= 2048 && o.PrefillChunk == 0 && o.ScoreLast == 0 && len(o.ScoreRanges) == 0 {
 					// One forward, as before chunking existed (reference files stay valid).
 					mlx.Scoped(func() { mlx.Eval(forward(0, r[0])) })
 				} else {
@@ -643,7 +667,7 @@ func (t *TeacherForced) newResult(p string, h refHeader, elapsed time.Duration, 
 		HitRate: s.HitRate(), ReadMB: s.PerToken(float64(s.BytesRead) / 1e6),
 		MsPerToken:  float64(elapsed.Microseconds()) / 1e3 / math.Max(1, float64(h.Positions)),
 		WallSeconds: wall.Seconds(), MLXPeakMB: float64(mlx.PeakMemory()) / 1e6,
-		KV: KVSetting{Tiers: t.m.kvTiers}.String(), KVTiers: t.lastKV.results(), KVMB: float64(t.lastKV.total()) / 1e6,
+		KV: KVSetting{Tiers: t.m.kvTiers, Pin: t.m.kvPin}.String(), KVTiers: t.lastKV.results(), KVMB: float64(t.lastKV.total()) / 1e6,
 	}
 	if t.m.experts.cfg.Mode == expertModeFast {
 		// The fast mode drops or substitutes its missed routes.

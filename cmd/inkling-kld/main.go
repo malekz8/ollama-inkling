@@ -24,6 +24,16 @@
 // prefill of the rest (-prefill-chunk, auto by default). -buckets gives the
 // position buckets of the per-bucket KLD / NLL report.
 //
+// Chat evaluation: -chat FILE.jsonl (one Ollama chat message per line,
+// {"role", "content"}, optional "tool_name", "thinking", "score": true) is
+// rendered with Ollama's Inkling 2 renderer into one token stream, so the
+// chat roles are real, and only the messages of -score-role (default
+// assistant; with any "score": true line, only those) are scored, each as
+// decode steps after a chunked, unscored prefill of what precedes it.
+// -kv-pin none,system+user runs every tiered setting once per pin setting
+// (roles kept bf16, '+' between roles; default OLLAMA_INKLING_KV_PIN, else
+// system+user), -kv-pin-max the pin budget (OLLAMA_INKLING_KV_PIN_MAX, 8192).
+//
 // -generate FILE runs greedy generation instead (needle tests, runs/needle.py):
 // FILE is JSON {"segments": ["context", "question 1", ...]}; the context is
 // prefilled, then after each question the model answers greedily up to a
@@ -56,6 +66,8 @@ type options struct {
 	dryRun                                               bool
 
 	kv, buckets, generate, scoreAt                  string
+	chat, scoreRole, kvPin                          string
+	kvPinMax                                        int
 	kvRecent, kvQ8, kvQ4, kvFloor, kvBlock, kvGroup int
 	scoreLast, prefillChunk, maxNew                 int
 	chunkScratchMB                                  float64
@@ -65,6 +77,10 @@ func main() {
 	var o options
 	flag.StringVar(&o.model, "model", "inkling2-mini:oq25e", "model name in the local Ollama store")
 	flag.StringVar(&o.text, "text", "", "text file to score; a line holding only %%% starts a new document")
+	flag.StringVar(&o.chat, "chat", "", "chat JSONL file instead of -text: one message {role, content[, tool_name, thinking, score]} per line, rendered with the Inkling 2 template; scores -score-role messages")
+	flag.StringVar(&o.scoreRole, "score-role", "assistant", "with -chat: role of the scored messages (only those with \"score\": true if any line sets it)")
+	flag.StringVar(&o.kvPin, "kv-pin", "", "comma-separated pin settings, each tiered KV setting runs once per setting: none or roles joined by '+' (system, user, tool), e.g. none,system+user (default: OLLAMA_INKLING_KV_PIN, else system+user)")
+	flag.IntVar(&o.kvPinMax, "kv-pin-max", -1, "pinned tokens per sequence at most, 0 no cap (OLLAMA_INKLING_KV_PIN_MAX, default 8192)")
 	flag.StringVar(&o.tokens, "tokens", "", "token file instead of -text: ids separated by spaces or commas, %%% lines split documents")
 	flag.IntVar(&o.ctx, "ctx", 2048, "context window: documents are cut into windows of this many tokens, each with fresh caches")
 	flag.IntVar(&o.prefill, "prefill", 0, "tokens of each window run in one unscored forward before the decode steps")
@@ -122,8 +138,8 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	if o.generate == "" && (o.text == "") == (o.tokens == "") {
-		return fmt.Errorf("give exactly one of -text and -tokens (or -generate)")
+	if inputs := btoi(o.text != "") + btoi(o.tokens != "") + btoi(o.chat != ""); o.generate == "" && inputs != 1 {
+		return fmt.Errorf("give exactly one of -text, -tokens and -chat (or -generate)")
 	}
 	kvs, err := parseKV(o)
 	if err != nil {
@@ -227,7 +243,29 @@ func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.P
 	defer tf.Close()
 
 	var docs [][]int32
-	if o.tokens != "" {
+	var scoreRanges [][2]int
+	if o.chat != "" {
+		msgs, err := loadChat(o.chat)
+		if err != nil {
+			return err
+		}
+		tok := tf.Tokenizer()
+		ids, spans, err := renderChat(msgs, func(s string) []int32 { return tok.Encode(s, tok.AddBOS()) })
+		if err != nil {
+			return fmt.Errorf("-chat: %w", err)
+		}
+		if scoreRanges = chatScoreRanges(msgs, spans, o.scoreRole); len(scoreRanges) == 0 {
+			return fmt.Errorf("-chat: no %s message to score", o.scoreRole)
+		}
+		docs = [][]int32{ids}
+		o.ctx = max(o.ctx, len(ids))
+		o.maxTokens = 0
+		roles := map[string]int{}
+		for k, m := range msgs {
+			roles[m.Role] += spans[k][1] - spans[k][0]
+		}
+		fmt.Fprintf(os.Stderr, "chat: %d messages, %d tokens (by role %v), scored ranges %v\n", len(msgs), len(ids), roles, scoreRanges)
+	} else if o.tokens != "" {
 		data, err := os.ReadFile(o.tokens)
 		if err != nil {
 			return err
@@ -262,6 +300,7 @@ func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.P
 	opts := inkling2.TeacherForcedOptions{
 		Docs: docs, Context: o.ctx, Prefill: o.prefill, TopK: o.topK, RefPath: o.ref, Policies: policies, Prefetch: prefetch, Progress: os.Stderr,
 		KV: kvs, ScoreLast: o.scoreLast, PrefillChunk: o.prefillChunk, ChunkScratchBytes: int64(o.chunkScratchMB * (1 << 20)),
+		ScoreRanges: scoreRanges,
 	}
 	if opts.Buckets, err = parseInts(o.buckets); err != nil {
 		return fmt.Errorf("-buckets: %w", err)
@@ -297,7 +336,7 @@ func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.P
 		return err
 	}
 	defer f.Close()
-	input := o.text + o.tokens
+	input := o.text + o.tokens + o.chat
 	stamp := time.Now().UTC().Format(time.RFC3339)
 	var results []inkling2.PolicyResult
 	err = tf.Run(opts, func(r inkling2.PolicyResult) error {
@@ -415,6 +454,29 @@ func parseKV(o options) ([]inkling2.KVSetting, error) {
 			*f.dst = f.v
 		}
 	}
+	envPin, err := inkling2.KVPinFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	pinMax := envPin.Max
+	if o.kvPinMax >= 0 {
+		pinMax = o.kvPinMax
+	}
+	pins := []inkling2.KVPin{envPin}
+	pins[0].Max = pinMax
+	if strings.TrimSpace(o.kvPin) != "" {
+		pins = nil
+		for _, f := range strings.Split(o.kvPin, ",") {
+			if strings.TrimSpace(f) == "" {
+				continue
+			}
+			p, err := inkling2.ParseKVPin(f, pinMax)
+			if err != nil {
+				return nil, err
+			}
+			pins = append(pins, p)
+		}
+	}
 	spec := o.kv
 	if spec == "" && o.generate != "" {
 		spec = "bf16,tiered"
@@ -428,7 +490,14 @@ func parseKV(o options) ([]inkling2.KVSetting, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, s)
+		if s.Tiers == nil {
+			out = append(out, s)
+			continue
+		}
+		for _, p := range pins {
+			s.Pin = p
+			out = append(out, s)
+		}
 	}
 	return out, nil
 }
@@ -529,3 +598,10 @@ func generate(o options, kvs []inkling2.KVSetting) error {
 }
 
 func gb(b int64) float64 { return float64(b) / 1e9 }
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

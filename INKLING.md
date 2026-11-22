@@ -245,3 +245,25 @@ largest power of two <= 2048 whose dense attention buffers, ~3 x 24 heads x chun
 `runs/build_long_text.py` -> `runs/long_text.txt` (docs/ markdown + Go sources with file headers, 100K chars, ~30-33K
 tokens). `runs/needle.py`: 5 synthetic 7-digit vault codes at depths 0.05-0.95, questions at the end, answers kept in
 context, recall per needle, bf16 then tiered per floor (`--self-test` checks the script without a model).
+
+## Tiered KV, phase 2: pinned system/user tokens (2026-11-21, uncommitted, tiny-model tests only)
+- Roles are tracked in the model, no server plumbing: the chat markers' ids are read from the tokenizer at load
+  (`<|message_system|>` 200002, `<|message_user|>` 200000, `<|message_model|>` 200001, `<|message_tool|>` 200003,
+  `<|end_message|>` 200010, `<|content_model_end_sampling|>` 200006). `Forward` hands each row's ids (`InputIDs`,
+  `SeqOffsets`, `SeqQueryLens`) to the sequence's `cache.Pins` (one per `NewCaches`, shared by its 8 tiered caches)
+  before the caches update. State machine: a role marker opens its role, `<|end_message|>` closes it (markers belong
+  to the message), end-of-sampling closes an assistant turn; other tokens take the open role. Ids are read back
+  lazily (at the next forward or when a demotion needs them), so pipelined decode is not synchronized.
+- Pins keep the state after every position (1 byte/token) plus merged pinned spans; `Restore`/`Free` truncate, so a
+  rewind resumes from the role at the rewind point; prefix reuse in the same slot keeps the pins below it.
+- Demotion: a pinned position targets bf16; ranges split at pin boundaries, so a pinned range older than the tail
+  becomes a bf16 run between quantized runs (no second copy; unpinned neighbours in the same block are demoted exactly
+  as without pins, quantization being per token). Attention joins one array per run: about 2 per pinned island + tiers.
+- Env: `OLLAMA_INKLING_KV_PIN` = `system,user` (default) | any of `system`, `user`, `tool` | `none`;
+  `OLLAMA_INKLING_KV_PIN_MAX` 8192 (0: no cap): beyond it the oldest pinned tokens become demotable (logged once).
+- KLD: `-chat FILE.jsonl` (Ollama's inkling2 renderer, `-score-role assistant`, only `"score": true` lines if any),
+  `-kv-pin none,system+user` (each tiered setting once per pin setting), `-kv-pin-max`. `runs/build_chat_eval.py`
+  writes `runs/chat_eval.jsonl` (synthetic, 7,223 tokens: system 141, user 260, tool 6,164; 4 late answers = 147
+  scored positions that need the early facts). The RAM gate counts the pin budget as bf16 (worst case).
+- Tests: `go test ./mlxrunner/cache -run 'Pin|Tiered'`, `go test ./mlxrunner/model/inkling2 -run 'KVPin|KLDTieredKV'`,
+  `go test ./cmd/inkling-kld` (+ `INKLING_TOKENIZER_DIR=~/models/Inkling-2-Mini-oQ2.5e-mtp` for the real tokenizer).

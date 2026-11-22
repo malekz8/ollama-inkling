@@ -33,6 +33,11 @@ type targetModel struct {
 	// kvTiers, when set, makes the global layers' caches age-tiered
 	// (kv_tiers.go); nil keeps bf16 KVCache.
 	kvTiers *cache.TierConfig
+	// kvPin selects the chat roles whose tokens tiered caches keep bf16
+	// (kv_pins.go); markers are the chat template's token ids.
+	kvPin     KVPin
+	markers   chatMarkers
+	pinWarned bool
 
 	Embed         nn.EmbeddingLayer
 	EmbedNorm     *mlx.Array
@@ -100,12 +105,15 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, fmt.Errorf("parse Inkling2 tokenizer: %w", err)
 	}
 
-	m := &targetModel{config: cfg.Text, plan: plan, tok: tok}
+	m := &targetModel{config: cfg.Text, plan: plan, tok: tok, markers: chatMarkersFrom(tok)}
 	tiers, err := loadKVTiers()
 	if err != nil {
 		return nil, err
 	}
 	if err := m.SetKVTiers(tiers); err != nil {
+		return nil, err
+	}
+	if m.kvPin, err = KVPinFromEnv(); err != nil {
 		return nil, err
 	}
 	oq, skipped := oqManifestLayout(root.Manifest.TensorLayers())
@@ -208,12 +216,15 @@ func (*targetModel) AlignPrefillToSnapshots() {}
 
 func (m *targetModel) NewCaches() []cache.Cache {
 	states := make([]cache.Cache, 0, numVisitCaches*len(m.plan))
+	pins := m.newPins() // one per sequence, shared by its tiered caches
 	for _, visit := range m.plan {
 		a := m.Layers[visit.layer].Attention
 		if a.window > 0 {
 			states = append(states, cache.NewOrderedWindowKVCache(a.window))
 		} else if m.kvTiers != nil {
-			states = append(states, cache.NewTieredKVCache(*m.kvTiers))
+			t := cache.NewTieredKVCache(*m.kvTiers)
+			t.SetPins(pins)
+			states = append(states, t)
 		} else {
 			states = append(states, cache.NewKVCache())
 		}
@@ -236,6 +247,7 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 		}
 	}
 	tieredBefore := firstTieredOffset(caches)
+	m.observePins(b, caches)
 	embeddings := m.embedTokens(b.InputIDs)
 	state := residualStream{partial: m.imageEmbeddings(b, embeddings)}
 	var prelude residualStream

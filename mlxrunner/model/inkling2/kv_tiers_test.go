@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -400,6 +401,54 @@ func TestTeacherForcedKLDTieredKV(t *testing.T) {
 				if !slices.Equal(outs[0][i].Tokens, outs[1][i].Tokens) {
 					t.Fatalf("all-bf16 tiers generate %v, bf16 %v", outs[1][i].Tokens, outs[0][i].Tokens)
 				}
+			}
+
+			// Chat-structured eval: score ranges (assistant messages) and pins.
+			tf.m.markers = tinyMarkers
+			chat, roles := tinyChatStream()
+			var ranges [][2]int
+			for i := 0; i+1 < len(chat); i++ {
+				if roles[i+1] == roleModel && chat[i+1] != tinyMarkers.model {
+					if n := len(ranges); n > 0 && ranges[n-1][1] == i {
+						ranges[n-1][1] = i + 1
+					} else {
+						ranges = append(ranges, [2]int{i, i + 1})
+					}
+				}
+			}
+			scored := 0
+			for _, r := range ranges {
+				scored += r[1] - r[0]
+			}
+			pinned := mustPin(t, "system,user", 0)
+			chatKV := []KVSetting{{Tiers: &tiers}, {Tiers: &tiers, Pin: pinned}}
+			chatOpts := TeacherForcedOptions{
+				Docs: [][]int32{chat}, Context: len(chat), TopK: 16, RefPath: ref,
+				Policies: []ExpertPolicy{exact}, KV: chatKV, PrefillChunk: 64, ScoreRanges: ranges,
+			}
+			results = nil
+			if err := tf.Run(chatOpts, func(r PolicyResult) error {
+				results = append(results, r)
+				line, _ := json.Marshal(r)
+				t.Logf("chat: %s", line)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(results) != 3 || results[0].Positions != scored || len(ranges) != 3 {
+				t.Fatalf("chat results %+v (ranges %v)", results, ranges)
+			}
+			bf16Tokens := func(r PolicyResult) int {
+				for _, x := range r.KVTiers {
+					if x.Bits == 16 {
+						return x.Tokens
+					}
+				}
+				return 0
+			}
+			if results[2].KV != chatKV[1].String() || !strings.Contains(results[2].KV, "pin=system+user") ||
+				bf16Tokens(results[2]) <= bf16Tokens(results[1])+5*90 || results[2].KLDMean <= 0 {
+				t.Fatalf("pinned chat run %+v vs unpinned %+v", results[2], results[1])
 			}
 		})
 	})

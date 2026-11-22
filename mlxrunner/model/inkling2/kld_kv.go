@@ -17,6 +17,8 @@ import (
 // bf16 (Tiers nil) or age-tiered.
 type KVSetting struct {
 	Tiers *cache.TierConfig
+	// Pin selects the chat roles kept bf16 in tiered caches (kv_pins.go).
+	Pin KVPin
 }
 
 func (s KVSetting) String() string {
@@ -24,7 +26,20 @@ func (s KVSetting) String() string {
 		return "bf16"
 	}
 	c := s.Tiers
-	return fmt.Sprintf("tiered:r%d:q8@%d:q4@%d:f%d:b%d:g%d", c.Recent, c.Q8, c.Q4, c.FloorBits, c.Block, c.GroupSize)
+	out := fmt.Sprintf("tiered:r%d:q8@%d:q4@%d:f%d:b%d:g%d", c.Recent, c.Q8, c.Q4, c.FloorBits, c.Block, c.GroupSize)
+	if s.Pin.Enabled() {
+		out += ":pin=" + s.Pin.String()
+	}
+	return out
+}
+
+// apply switches the model's new caches to the setting.
+func (s KVSetting) apply(m *targetModel) error {
+	if err := m.SetKVTiers(s.Tiers); err != nil {
+		return err
+	}
+	m.SetKVPin(s.Pin)
+	return nil
 }
 
 // ParseKVSetting reads "bf16" or "tiered"; tiered takes the settings in
@@ -63,6 +78,14 @@ func (t *TeacherForced) KVBytesFor(ctx int, s KVSetting) int64 {
 				n += int64(count) * s.Tiers.TokenBytes(bits, c.KVHeads, c.HeadDim)
 			}
 			n += int64(256) * s.Tiers.TokenBytes(16, c.KVHeads, c.HeadDim) // tail capacity
+			if s.Pin.Enabled() {
+				// Worst case: the pin budget (or every token) held bf16.
+				pinned := ctx
+				if s.Pin.Max > 0 {
+					pinned = min(ctx, s.Pin.Max)
+				}
+				n += int64(pinned) * (s.Tiers.TokenBytes(16, c.KVHeads, c.HeadDim) - s.Tiers.TokenBytes(s.Tiers.FloorBits, c.KVHeads, c.HeadDim))
+			}
 		default:
 			n += int64(2 * 2 * ctx * width)
 		}
@@ -294,9 +317,9 @@ func (t *TeacherForced) Generate(o GenerateOptions) ([]GenerateResult, []KVTierR
 	if err := t.m.SetExpertPolicy(ExpertPolicy{mode: expertModeExact}); err != nil {
 		return nil, nil, err
 	}
-	loaded := t.m.kvTiers
-	defer func() { t.m.kvTiers = loaded }()
-	if err := t.m.SetKVTiers(o.KV.Tiers); err != nil {
+	loaded, loadedPin := t.m.kvTiers, t.m.kvPin
+	defer func() { t.m.kvTiers, t.m.kvPin = loaded, loadedPin }()
+	if err := o.KV.apply(t.m); err != nil {
 		return nil, nil, err
 	}
 	opts := TeacherForcedOptions{PrefillChunk: o.PrefillChunk, ChunkScratchBytes: o.ChunkScratchBytes}
