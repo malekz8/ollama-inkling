@@ -14,7 +14,8 @@ import (
 )
 
 // expertParts is the number of byte ranges of one expert: codes, scales and
-// biases of the gate/up bank, then of the down bank.
+// biases (affine) or global scale (NVFP4) of the gate/up bank, then of the
+// down bank.
 const expertParts = 6
 
 // expertFile is a blob opened once for positional reads. On macOS the file
@@ -44,7 +45,7 @@ type expertTensor struct {
 	offset int64
 	stride int64
 	dtype  mlx.DType
-	dims   []int // per-expert shape
+	dims   []int // per-expert shape ([] for a per-expert scalar)
 }
 
 func (t expertTensor) read(expert int, dst []byte) error {
@@ -56,8 +57,10 @@ func (t expertTensor) read(expert int, dst []byte) error {
 }
 
 type expertBankSource struct {
+	// biases holds the per-expert global scale of an NVFP4 bank.
 	codes, scales, biases expertTensor
 	bits, groupSize       int
+	nvfp4                 bool
 }
 
 func (b expertBankSource) tensors() [3]expertTensor {
@@ -171,7 +174,8 @@ func openExpertStore(c textConfig, blobs map[string]string, readers int) (*exper
 		if err := dtype.UnmarshalJSON([]byte(`"` + td.Dtype + `"`)); err != nil {
 			return expertTensor{}, fmt.Errorf("Inkling2 expert tensor %q dtype %s: %w", name, td.Dtype, err)
 		}
-		if len(td.Shape) != 3 || int(td.Shape[0]) != c.Experts {
+		// Banks are [experts, rows, columns]; NVFP4 global scales are [experts].
+		if (len(td.Shape) != 3 && len(td.Shape) != 1) || int(td.Shape[0]) != c.Experts {
 			return expertTensor{}, fmt.Errorf("Inkling2 expert tensor %q has shape %v, want %d experts first", name, td.Shape, c.Experts)
 		}
 		f, ok := opened[path]
@@ -182,10 +186,31 @@ func openExpertStore(c textConfig, blobs map[string]string, readers int) (*exper
 			opened[path] = f
 			s.files = append(s.files, f)
 		}
+		dims := []int{}
+		for _, d := range td.Shape[1:] {
+			dims = append(dims, int(d))
+		}
 		return expertTensor{
-			file: f, offset: td.Offset(), stride: td.Size / int64(c.Experts), dtype: dtype,
-			dims: []int{int(td.Shape[1]), int(td.Shape[2])},
+			file: f, offset: td.Offset(), stride: td.Size / int64(c.Experts), dtype: dtype, dims: dims,
 		}, nil
+	}
+	// nvfp4Bank checks an oQ NVFP4 bank: U32 words of eight E2M1 codes, a U8
+	// (E4M3) scale per 16 input columns and an FP32 global scale per expert.
+	nvfp4Bank := func(base string, codes, scales expertTensor, globalName string, rows, in int) (expertBankSource, error) {
+		global, err := tensor(globalName, globalName)
+		if err != nil {
+			return expertBankSource{}, err
+		}
+		s.names = append(s.names, base, base+".scale", globalName)
+		switch {
+		case in%16 != 0 || !slices.Equal(codes.dims, []int{rows, in / 8}) || codes.dtype != mlx.DTypeUint32:
+			return expertBankSource{}, fmt.Errorf("Inkling2 NVFP4 expert bank %q: %v %v, want U32 [%d, %d]", base, codes.dtype, codes.dims, rows, in/8)
+		case !slices.Equal(scales.dims, []int{rows, in / 16}) || scales.dtype != mlx.DTypeUint8:
+			return expertBankSource{}, fmt.Errorf("Inkling2 NVFP4 expert bank %q scales %v %v, want U8 [%d, %d]", base, scales.dtype, scales.dims, rows, in/16)
+		case len(global.dims) != 0 || global.dtype != mlx.DTypeFloat32:
+			return expertBankSource{}, fmt.Errorf("Inkling2 NVFP4 expert bank %q global scale %v %v, want F32 per expert", base, global.dtype, global.dims)
+		}
+		return expertBankSource{codes: codes, scales: scales, biases: global, bits: 4, groupSize: 16, nvfp4: true}, nil
 	}
 	bank := func(layer int, name string, rows, in int) (expertBankSource, error) {
 		base := expertBankName(layer, name)
@@ -197,11 +222,17 @@ func openExpertStore(c textConfig, blobs map[string]string, readers int) (*exper
 		if err != nil {
 			return expertBankSource{}, err
 		}
+		if global := oqGlobalScaleName(base); blobs[global] != "" {
+			return nvfp4Bank(base, codes, scales, global, rows, in)
+		}
 		biases, err := tensor(base+".bias", base)
 		if err != nil {
 			return expertBankSource{}, err
 		}
 		s.names = append(s.names, base, base+".scale", base+".bias")
+		if len(codes.dims) != 2 || len(scales.dims) != 2 || len(biases.dims) != 2 {
+			return expertBankSource{}, fmt.Errorf("Inkling2 expert bank %q parts are not [experts, rows, columns]", base)
+		}
 		groups := scales.dims[1]
 		switch {
 		case codes.dtype != mlx.DTypeUint32 || codes.dims[0] != rows || codes.dims[1]*32%in != 0:

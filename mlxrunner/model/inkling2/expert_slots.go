@@ -91,7 +91,7 @@ func (s *expertSlots) syncMaps() {
 }
 
 func (s *expertSlots) arrays() [expertParts]*mlx.Array {
-	return [expertParts]*mlx.Array{s.gateUp.Weight, s.gateUp.BlockScales, s.gateUp.Biases, s.down.Weight, s.down.BlockScales, s.down.Biases}
+	return [expertParts]*mlx.Array{s.gateUp.Weight, s.gateUp.BlockScales, s.gateUp.tail(), s.down.Weight, s.down.BlockScales, s.down.tail()}
 }
 
 func (s *expertSlots) idle() bool {
@@ -121,8 +121,12 @@ func (s *expertSlots) writeSlot(slot int, parts [expertParts][]byte) {
 			if s.cache.checkInPlace {
 				before = arr.DataPointer()
 			}
-			update := mlx.FromBytes(parts[i], t.dtype, 1, t.dims[0], t.dims[1])
-			arr.Set(arr.SliceUpdate(update, mlx.Slice(slot, slot+1), mlx.Slice(), mlx.Slice()))
+			update := mlx.FromBytes(parts[i], t.dtype, append([]int{1}, t.dims...)...)
+			if len(t.dims) == 0 { // per-expert NVFP4 global scale
+				arr.Set(arr.SliceUpdate(update, mlx.Slice(slot, slot+1)))
+			} else {
+				arr.Set(arr.SliceUpdate(update, mlx.Slice(slot, slot+1), mlx.Slice(), mlx.Slice()))
+			}
 			if s.cache.checkInPlace && arr.DataPointer() != before {
 				s.cache.bankCopies++
 			}

@@ -49,7 +49,11 @@ func oqManifestLayout(layers []manifest.Layer) (oq bool, skipped []string) {
 func (m *targetModel) loadOQWeights(tensors map[string]*mlx.Array) error {
 	// With the SSD expert cache the expert banks stay in the blob files and
 	// the cache fills slot banks instead.
-	r := weightReader{tensors: tensors, skipExperts: m.experts != nil}
+	weightOnly, err := nvfp4WeightOnly()
+	if err != nil {
+		return err
+	}
+	r := weightReader{tensors: tensors, skipExperts: m.experts != nil, nvfp4WeightOnly: weightOnly}
 	c := m.config
 	embedding := r.oqMatrix(oqPrefix+"embed", c.HiddenSize, c.VocabSize)
 	head := r.oqMatrix("lm_head", c.HiddenSize, c.VocabSize)
@@ -206,6 +210,9 @@ func (r *weightReader) oqExperts(base string, experts, rows, cols int) expertBan
 	if r.skipExperts {
 		return expertBank{}
 	}
+	if global := r.tensors[base+".global_scale"]; global != nil {
+		return r.oqNVFP4Experts(base, experts, rows, cols)
+	}
 	m := r.oqMatrix(base, cols, experts, rows)
 	if m.bits == 0 {
 		return expertBank{Weight: m.weight}
@@ -318,4 +325,33 @@ func (r *weightReader) oqAttention(c textConfig, prefix string, local bool) self
 	a.KeyConv = shortConv{Weight: r.tensor(prefix+"attn.k_static", c.ConvTaps, kvWidth), Dynamic: k[1], heads: kvHeads}
 	a.ValueConv = shortConv{Weight: r.tensor(prefix+"attn.v_static", c.ConvTaps, kvWidth), Dynamic: v[1], heads: kvHeads}
 	return a
+}
+
+// oqNVFP4Experts reads a bank kept in the publisher's NVFP4 codes (oQ4e):
+// U32 words of eight E2M1 values, a U8 (E4M3) scale per 16 input columns and
+// a per-expert global scale; there are no affine biases.
+func (r *weightReader) oqNVFP4Experts(base string, experts, rows, cols int) expertBank {
+	name := base + ".weight"
+	if r.err == nil && cols%16 != 0 {
+		r.err = fmt.Errorf("Inkling2 NVFP4 bank %q has %d input columns, want a multiple of 16", name, cols)
+	}
+	weight := r.tensor(name, experts, rows, cols/8)
+	scales := r.tensor(name+"_scale", experts, rows, cols/16)
+	global := r.tensor(base+".global_scale", experts)
+	if r.err == nil {
+		switch {
+		case weight.DType() != mlx.DTypeUint32:
+			r.err = fmt.Errorf("Inkling2 NVFP4 bank %q has dtype %v, want uint32", name, weight.DType())
+		case scales.DType() != mlx.DTypeUint8:
+			r.err = fmt.Errorf("Inkling2 NVFP4 bank %q scales have dtype %v, want uint8", name, scales.DType())
+		}
+	}
+	if r.err != nil {
+		return expertBank{}
+	}
+	return expertBank{
+		Weight: weight, BlockScales: scales,
+		Maxima: global.AsType(mlx.DTypeFloat32), Denominator: oqNVFP4DenominatorArray(),
+		WeightOnly: r.nvfp4WeightOnly,
+	}
 }

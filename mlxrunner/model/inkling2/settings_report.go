@@ -175,6 +175,17 @@ func Settings(params map[string]any) []api.InklingSetting {
 		}
 	}
 
+	// --- NVFP4 experts (oQ4e) -------------------------------------------------
+	weightOnly, nvErr := nvfp4WeightOnly()
+	nvMode := nvfp4Act
+	if weightOnly {
+		nvMode = nvfp4Weight
+	}
+	nv := add(ex, envNVFP4, nvMode, nvfp4Act, nvfp4ModeHelp)
+	if nvErr != nil {
+		nv.Value, nv.Error = os.Getenv(envNVFP4), nvErr.Error()
+	}
+
 	// --- thinking -----------------------------------------------------------
 	const th = "thinking"
 	tb, tbErr := thinkBiasFromEnv()

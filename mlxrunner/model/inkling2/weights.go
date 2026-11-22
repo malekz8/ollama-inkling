@@ -71,6 +71,8 @@ type weightReader struct {
 	err     error
 	// skipExperts leaves oQ expert banks to the SSD expert cache.
 	skipExperts bool
+	// nvfp4WeightOnly runs oQ NVFP4 banks weight-only (OLLAMA_INKLING_NVFP4=weight).
+	nvfp4WeightOnly bool
 }
 
 func (r *weightReader) tensor(name string, shape ...int) *mlx.Array {

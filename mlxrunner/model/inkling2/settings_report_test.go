@@ -11,7 +11,7 @@ import (
 // (OLLAMA_INKLING_TEST_MODEL is for tests only).
 var allSettingEnvs = []string{
 	envExpertBudget, envExpertMode, envExpertPlan, envThresholdRule, envThreshold, envThresholdRenorm,
-	envFastPolicy, envExpertFastTokens, envExpertReaders, envExpertPromote,
+	envFastPolicy, envExpertFastTokens, envExpertReaders, envExpertPromote, envNVFP4,
 	envPrefetch, envPrefetchN, envPrefetchDepth, envPrefetchMB, envPrefetchCooc,
 	envKV, envKVRecent, envKVQ8, envKVQ4, envKVFloor, envKVBlock, envKVGroup, envKVPin, envKVPinMax,
 	envThinkBias, envThinkMarkers, envMLXCacheMB, envPrefillScratch,

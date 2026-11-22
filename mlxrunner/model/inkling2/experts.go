@@ -20,6 +20,21 @@ type expertBank struct {
 	Biases    *mlx.Array
 	Bits      int
 	GroupSize int
+
+	// WeightOnly runs an oQ NVFP4 bank as MLX's weight-only nvfp4 gather on
+	// BF16 activations, with Maxima as the MLX global scale (amax * 2688 /
+	// denominator), as oMLX does. Otherwise NVFP4 banks quantize their
+	// activations like the publisher's reference (4-over-6, outer scale).
+	WeightOnly bool
+}
+
+// tail is the bank's third stored part: affine biases, or the per-expert
+// NVFP4 global scale of an oQ bank.
+func (e expertBank) tail() *mlx.Array {
+	if e.affine() {
+		return e.Biases
+	}
+	return e.Maxima
 }
 
 func (e expertBank) affine() bool { return e.Bits != 0 }
@@ -32,6 +47,13 @@ func (e expertBank) project(x, indices, inputRows *mlx.Array, grouped bool) *mlx
 			x = mlx.Take(x, inputRows, 0)
 		}
 		result := mlx.GatherQMM(x, e.Weight, e.BlockScales, e.Biases, nil, indices, true, e.GroupSize, e.Bits, "affine", nil, grouped)
+		return result.AsType(x.DType())
+	}
+	if e.WeightOnly {
+		if inputRows != nil {
+			x = mlx.Take(x, inputRows, 0)
+		}
+		result := mlx.GatherQMM(x, e.Weight, e.BlockScales, nil, nil, indices, true, 16, 4, "nvfp4", e.Maxima, grouped)
 		return result.AsType(x.DType())
 	}
 	if e.BlockScales == nil {
@@ -187,7 +209,7 @@ func (e routedExperts) combine(flat, indices, weights *mlx.Array, grouped bool) 
 func (e routedExperts) gateUpInput(flat, indices, inputRows, scores *mlx.Array, grouped bool) *mlx.Array {
 	x := flat.ExpandDims(1).ExpandDims(1)
 	if mlx.MetalIsAvailable() && flat.DType() == mlx.DTypeBFloat16 && flat.Dim(1) == 2304 &&
-		e.GateUp.BlockScales != nil && e.GateUp.Maxima != nil && e.GateUp.Weight.Dim(0) == 128 && e.GateUp.Weight.Dim(1) == 2304 &&
+		e.GateUp.BlockScales != nil && e.GateUp.Maxima != nil && !e.GateUp.WeightOnly && e.GateUp.Weight.Dim(0) == 128 && e.GateUp.Weight.Dim(1) == 2304 &&
 		e.topK == 8 && e.gateCap == 4 && e.upCap == 25 {
 		inner, xmax := e.GateUp.nvfp4Inner(x, indices, inputRows, grouped)
 		gate, up := splitGateUp(inner)

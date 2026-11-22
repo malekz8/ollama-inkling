@@ -222,6 +222,10 @@ func (c *expertCache) attach(m *targetModel) error {
 	if err != nil {
 		return err
 	}
+	weightOnly, err := nvfp4WeightOnly()
+	if err != nil {
+		return err
+	}
 	var hosts [expertParts][]byte
 	var total int64
 	for l := range n {
@@ -247,11 +251,11 @@ func (c *expertCache) attach(m *targetModel) error {
 		}
 		arrays := make([]*mlx.Array, expertParts)
 		for i, t := range tensors {
-			arrays[i] = mlx.FromBytes(parts[i], t.dtype, slots[l], t.dims[0], t.dims[1])
+			arrays[i] = mlx.FromBytes(parts[i], t.dtype, append([]int{slots[l]}, t.dims...)...)
 		}
 		s := newExpertSlots(c, l, slots[l], order, pinned)
-		s.gateUp = expertBank{Weight: arrays[0], BlockScales: arrays[1], Biases: arrays[2], Bits: src.gateUp.bits, GroupSize: src.gateUp.groupSize}
-		s.down = expertBank{Weight: arrays[3], BlockScales: arrays[4], Biases: arrays[5], Bits: src.down.bits, GroupSize: src.down.groupSize}
+		s.gateUp = slotBank(src.gateUp, arrays[0:3], weightOnly)
+		s.down = slotBank(src.down, arrays[3:6], weightOnly)
 		ffn := &m.Layers[l].FeedForward
 		ffn.GateUp, ffn.Down, ffn.Slots = s.gateUp, s.down, s
 		c.layers = append(c.layers, s)
@@ -752,4 +756,16 @@ func mlxCacheLimitMB() int {
 		return v
 	}
 	return defaultMLXCacheMB
+}
+
+// slotBank wraps the three slot arrays of one bank: codes, scales and biases
+// (affine) or the per-expert global scale (NVFP4).
+func slotBank(src expertBankSource, parts []*mlx.Array, weightOnly bool) expertBank {
+	if src.nvfp4 {
+		return expertBank{
+			Weight: parts[0], BlockScales: parts[1], Maxima: parts[2],
+			Denominator: oqNVFP4DenominatorArray(), WeightOnly: weightOnly,
+		}
+	}
+	return expertBank{Weight: parts[0], BlockScales: parts[1], Biases: parts[2], Bits: src.bits, GroupSize: src.groupSize}
 }
