@@ -4,6 +4,12 @@
   </a>
 </p>
 
+> **This is an unofficial fork** of Ollama v0.40.17 (branch `inkling-ssd`) that runs
+> [Inkling-2-Mini](https://huggingface.co/mlx-community/Inkling-2-Mini-oQ2.5e-mtp) (26B looped MoE, 3.4B active) on
+> a 16 GB Apple-silicon Mac by keeping only part of its experts in RAM and streaming the rest from the SSD.
+> Start with [REPORT.md](REPORT.md) (features, how to build and test, results); design notes in
+> [INKLING.md](INKLING.md) and [PREFETCH-DESIGN.md](PREFETCH-DESIGN.md). Not affiliated with Ollama or Thinking Machines.
+
 # Ollama
 
 Start building with open models. Access the latest releases locally or in the cloud with complete privacy.

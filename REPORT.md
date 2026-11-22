@@ -1,6 +1,6 @@
 # Inkling-2-Mini on a 16 GB Mac: fork report (2026-11-21)
 
-Fork of Ollama v0.40.17 in `locallama/ollama-inkling`, branch `inkling-ssd` (`6ed5c90`..HEAD).
+Fork of Ollama v0.40.17, branch `inkling-ssd` (`6ed5c90`..HEAD).
 Model: `mlx-community/Inkling-2-Mini-oQ2.5e-mtp` (11.5 GB on disk; 26.4B total, 3.4B active; 128 experts x
 24 layers, top-8; layers 6-17 run 3 times per token). Imported as `inkling2-mini:oq25e` (default mode),
 `inkling2-mini:oq25e-exact` and `inkling2-mini:oq25e-mtp` (with the bundled drafter). Measurements: `runs/NOTES-sweeps.md`. Design details: `INKLING.md`,
@@ -25,14 +25,16 @@ Model: `mlx-community/Inkling-2-Mini-oQ2.5e-mtp` (11.5 GB on disk; 26.4B total, 
 | 13 | Thinking-only penalties: 46 overthinking-marker tokens at -2, only inside `<\|content_thinking\|>` (generic sampler gate, speculation-aware) | done, on by default | markers/100 thinking words 2.31 -> 1.43 and 3.95 -> 2.37; code prompt finished in 425 tokens instead of hitting 1000; answers outside thinking byte-identical |
 | 14 | MTP drafting: bundled DSpark drafter imported (`inkling2-mini:oq25e-mtp`) | done, optional tag | acceptance ~0.5; only +3% decode at 1.2 GB (each verify row pulls more experts off the SSD) |
 | 15 | Installed beside stock Ollama: LaunchAgent on 127.0.0.1:11435 with a runner watchdog, uninstall script | done, installed | stock Ollama.app on 11434 untouched |
-| 16 | qwenara studio entry `inkling2-mini` (threshold / mtp / exact) through `serve-inkling-ollama.sh` + `inkling_shim.py` | done | studio-shaped streaming request: thinking, tool call, tool-result round all correct |
+| 16 | qwenara studio entry (the author's local coding-agent UI, not in this repo) `inkling2-mini` (threshold / mtp / exact) through `serve-inkling-ollama.sh` + `inkling_shim.py` | done | studio-shaped streaming request: thinking, tool call, tool-result round all correct |
 
 Typical speed today (1.2-2 GB expert budget, limited by free RAM with apps open): decode 7.6-8.6 tok/s,
 prefill ~94 tok/s. Bigger budgets cut SSD reads sharply (simulated: 2.5 GB -> 67 fetches/token, 5.5 GB -> 25).
 
 ## How to test
 
-All commands from `~/Desktop/Claude Code Projects/locallama/ollama-inkling`.
+All commands from the repository root. Build first: `go build -o ollama .` (after the stock CMake build of
+`build/lib/ollama`, see docs/development.md); the model goes in `~/models/Inkling-2-Mini-oQ2.5e-mtp` (Hugging Face
+`mlx-community/Inkling-2-Mini-oQ2.5e-mtp`).
 
 **Unit tests (no real model, safe any time, ~2 min)**
 ```
@@ -43,11 +45,11 @@ GOFLAGS=-mod=mod GOPROXY=off GOTOOLCHAIN=local go test ./mlx/ ./mlxrunner/ ./mlx
 ```
 OLLAMA_HOST=127.0.0.1:11435 ~/.local/ollama-inkling/bin/ollama run inkling2-mini:oq25e       # or :oq25e-mtp, :oq25e-exact
 ```
-It has a fixed 1.5 GB expert budget and no RAM gate of its own (its watchdog stops the model runner after 5 s of
-critical pressure), so check free RAM (~5 GB needed) before a long session. Log: `~/Library/Logs/ollama-inkling.log`.
+It has a fixed 2.5 GB expert budget (since 2026-11-22; was 1.5) and no RAM gate of its own (its watchdog stops the model runner after 5 s of
+critical pressure), so check free RAM (~6 GB needed) before a long session. Log: `~/Library/Logs/ollama-inkling.log`.
 Settings: re-run `install/install.sh` with `BUDGET_MB=`, `CTX=`, `KV=tiered`, `PORT=`; remove with `install/uninstall.sh`.
 
-**In qwenara studio:** `cd ../qwenara-studio && MODEL=inkling2-mini ./start.sh`, or pick "Inkling-2-Mini" in the
+**In qwenara studio** (the author's local agent UI, not in this repo): `MODEL=inkling2-mini ./start.sh`, or pick "Inkling-2-Mini" in the
 model picker (mode threshold, mtp or exact). Shim tests: `python3 -I -m unittest discover -s tests -p 'test_inkling_shim.py'`.
 
 **Thinking penalties and MTP** (against a running server):

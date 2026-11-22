@@ -6,7 +6,7 @@
 #   - a memory watchdog in the same agent: if macOS memory pressure stays CRITICAL for 5 s it stops only the
 #     fork's model runner (the server stays up; the next request reloads)
 # Stock Ollama.app on 11434 is not touched (still auto-updates). Uninstall: install/uninstall.sh
-# Re-run after rebuilding the fork to update the installed copy. Options (env): PORT=11435 BUDGET_MB=1500
+# Re-run after rebuilding the fork to update the installed copy. Options (env): PORT=11435 BUDGET_MB=2500
 # CTX=32768 KV=tiered.
 set -euo pipefail
 repo="${0:A:h:h}"
@@ -14,7 +14,7 @@ dest="$HOME/.local/ollama-inkling"
 label="com.locallama.ollama-inkling"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 port="${PORT:-11435}"
-budget="${BUDGET_MB:-1500}"
+budget="${BUDGET_MB:-2500}"
 ctx="${CTX:-32768}"          # context cap (KV grows with use, so short chats stay small)
 kv="${KV:-}"                 # KV=tiered: age-tiered global-layer KV (q8/q4, system+user pinned bf16)
 

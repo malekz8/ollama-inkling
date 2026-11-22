@@ -16,3 +16,15 @@ llama/build
 llama/vendor
 /ollama
 integration/testdata/models/
+
+# Inkling fork: local run outputs (server logs hold absolute home paths; references, traces and saved
+# responses are large and machine-specific). Only the scripts, notes and synthetic eval inputs are tracked.
+/runs/*
+!/runs/*.py
+!/runs/*.sh
+!/runs/NOTES-sweeps.md
+!/runs/eval_text.txt
+!/runs/calib_text.txt
+!/runs/chat_eval.jsonl
+# macOS Finder/iCloud duplicates ("file 2.h")
+* 2.*

@@ -126,3 +126,15 @@ Mean 8.60 -> 8.88 tok/s (+3%, within noise). Acceptance 0.36-0.67 (first draft t
 tokens per round; the depth controller settles at 1-2 drafts. Why: verifying k rows costs 123 ms (plain) ->
 204 (1 draft) -> 258 (2) -> 338 (3) -> 430 ms (7): each extra row routes to new experts that must come off the SSD.
 MTP pays only with a much bigger resident expert set (or expert-aware drafting). Default stays threshold, no draft.
+
+## Service budget 1.5 -> 2.5 GB (2026-11-22)
+User report at 1.5 GB: a single-HTML-file request, 3,048-token prompt at 127 tok/s, 5,904 tokens generated at
+7.20 tok/s (13m40s). Offline replay of the eval route trace, threshold weight 0.08 (`trace_tools.py simulate`):
+| budget | hit | fetched/token | MB read/token | dropped mass/token | est. ms/token |
+|---|---|---|---|---|---|
+| 1500 | 0.713 | 68.1 | 187 | 2.40 | 117 |
+| 2000 | 0.771 | 52.4 | 144 | 2.00 | 109 |
+| 2500 | 0.814 | 40.8 | 111 | 1.69 | 102 |
+| 3000 | 0.847 | 32.5 | 88 | 1.45 | 98 |
+Service and studio launcher now default to 2500 MB (-40% SSD reads, less dropped routing mass; rough model ~13%
+faster). Not measured live yet (only ~6.3 GB reclaimable at the time).

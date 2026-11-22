@@ -290,9 +290,9 @@ context, recall per needle, bf16 then tiered per floor (`--self-test` checks the
 ## MTP import (2026-11-21)
 Stock v0.40.17 already has the Inkling DSpark drafter (`draft.go`, arch `Inkling2ForConditionalGenerationMTP`) and
 the block speculation path (`dflash.go`, `speculate*.go`); only the import was missing. Draft dir
-`~/prune-runs/inkling/mtp-draft/`: `config.json` = the checkpoint's `mtp_config` + `architectures`, and
+`<work>/mtp-draft/`: `config.json` = the checkpoint's `mtp_config` + `architectures`, and
 `model.safetensors` -> symlink to `mtp.safetensors` (tensor names already match). Modelfile
-`~/prune-runs/inkling/Modelfile.mtp` (`FROM inkling2-mini:oq25e`, `DRAFT <dir>`, RENDERER/PARSER inkling2) ->
+`<work>/Modelfile.mtp` (`FROM inkling2-mini:oq25e`, `DRAFT <dir>`, RENDERER/PARSER inkling2) ->
 tag `inkling2-mini:oq25e-mtp` (54 draft tensors, bf16, 0.64 GB new blobs; the target is not re-imported). The
 CLI must run from the repo root (it looks for the MLX dylibs under ./build/lib/ollama).
 Result (runs/NOTES-sweeps.md): works (acceptance ~0.5, first token ~0.78) but only +3% decode at a 1.2 GB budget,
@@ -301,12 +301,12 @@ because every extra verify row pulls more experts off the SSD (verify cost 123 m
 ## Install beside stock Ollama (2026-11-21)
 `install/install.sh`: copies the binary and build/lib/ollama to `~/.local/ollama-inkling/`, LaunchAgent
 `com.locallama.ollama-inkling` runs `run-service.sh` (`ollama serve` on 127.0.0.1:11435 + a watchdog that stops
-only the model runner after 5 s of critical pressure). Env in the plist: budget 1500 MB, ctx 32768, one model,
+only the model runner after 5 s of critical pressure). Env in the plist: budget 2500 MB (1500 until 2026-11-22), ctx 32768, one model,
 one slot, keep-alive 5m, no prune; options `PORT BUDGET_MB CTX KV=tiered`. Same store as stock
 (`~/.ollama/models`); Ollama.app on 11434 untouched. `install/uninstall.sh` removes the agent and the copy (keeps
 models). Re-run install.sh after rebuilding.
 
-## qwenara studio entry (2026-11-21)
+## qwenara studio entry (2026-11-21; the author's local coding-agent UI, not in this repo)
 `qwenara-studio/serve-inkling-ollama.sh --mode threshold|mtp|exact` (tags oq25e / oq25e-mtp / oq25e-exact): RAM
 preflight like the other launchers (`--preflight-json`), loads the tag in the service, writes `.server.json`, runs
 `inkling_shim.py` on :8111 and unloads the model from the service on exit. The shim maps the studio's
