@@ -267,3 +267,45 @@ context, recall per needle, bf16 then tiered per floor (`--self-test` checks the
   scored positions that need the early facts). The RAM gate counts the pin budget as bf16 (worst case).
 - Tests: `go test ./mlxrunner/cache -run 'Pin|Tiered'`, `go test ./mlxrunner/model/inkling2 -run 'KVPin|KLDTieredKV'`,
   `go test ./cmd/inkling-kld` (+ `INKLING_TOKENIZER_DIR=~/models/Inkling-2-Mini-oQ2.5e-mtp` for the real tokenizer).
+
+## Thinking-only penalties (2026-11-21)
+- `mlxrunner/sample/think.go`: a generic `sample.ThinkBias{Open, Close, Tokens, Bias}` in the sampler. Each slot
+  keeps a lazy [1,1] gate (1 inside thinking): seeded from the prompt at `Add`, advanced on the device by sampled
+  tokens (`Sample`, uniform and serial paths), on the host by `Commit` (accepted speculative tokens), and per
+  verification row by a scan over the draft chain (`Distribution`, `SpeculativeScores`), so speculative decoding
+  samples exactly from the biased target. No device sync is added. It survives `Free`.
+- `mlxrunner/model/inkling2/think_bias.go`: the hook `ThinkBias()` (runner.go installs it on the sampler).
+  Open `<|content_thinking|>` (200008); close `<|end_message|>`, `<|content_text|>`, end-of-sampling and every
+  role marker. Tokens: the studio's 49 overthinking markers (40 are single Inkling tokens; " Hmm", " hmm",
+  " Alternatively", " alternatively", " unsure", " reconsider", " rethink", " backtrack", " revisit" are not)
+  plus line-start forms Wait, Hmm, Hmmm, Actually, Maybe, Perhaps: 46 tokens at -2.
+- Env: `OLLAMA_INKLING_THINK_BIAS` (default -2; `off`/0 disables), `OLLAMA_INKLING_THINK_MARKERS=paper|paper+line`.
+  No per-request switch (the studio's `think_bias` field is ignored by the shim).
+- Tests: `mlxrunner/sample/think_test.go` (prompt gate, sampled transitions, draft-chain rows with and without
+  history, Commit, Free, off), `think_bias_test.go` (real Inkling tokenizer when present, env parsing).
+
+## MTP import (2026-11-21)
+Stock v0.40.17 already has the Inkling DSpark drafter (`draft.go`, arch `Inkling2ForConditionalGenerationMTP`) and
+the block speculation path (`dflash.go`, `speculate*.go`); only the import was missing. Draft dir
+`~/prune-runs/inkling/mtp-draft/`: `config.json` = the checkpoint's `mtp_config` + `architectures`, and
+`model.safetensors` -> symlink to `mtp.safetensors` (tensor names already match). Modelfile
+`~/prune-runs/inkling/Modelfile.mtp` (`FROM inkling2-mini:oq25e`, `DRAFT <dir>`, RENDERER/PARSER inkling2) ->
+tag `inkling2-mini:oq25e-mtp` (54 draft tensors, bf16, 0.64 GB new blobs; the target is not re-imported). The
+CLI must run from the repo root (it looks for the MLX dylibs under ./build/lib/ollama).
+
+## Install beside stock Ollama (2026-11-21)
+`install/install.sh`: copies the binary and build/lib/ollama to `~/.local/ollama-inkling/`, LaunchAgent
+`com.locallama.ollama-inkling` runs `run-service.sh` (`ollama serve` on 127.0.0.1:11435 + a watchdog that stops
+only the model runner after 5 s of critical pressure). Env in the plist: budget 1500 MB, ctx 32768, one model,
+one slot, keep-alive 5m, no prune; options `PORT BUDGET_MB CTX KV=tiered`. Same store as stock
+(`~/.ollama/models`); Ollama.app on 11434 untouched. `install/uninstall.sh` removes the agent and the copy (keeps
+models). Re-run install.sh after rebuilding.
+
+## qwenara studio entry (2026-11-21)
+`qwenara-studio/serve-inkling-ollama.sh --mode threshold|mtp|exact` (tags oq25e / oq25e-mtp / oq25e-exact): RAM
+preflight like the other launchers (`--preflight-json`), loads the tag in the service, writes `.server.json`, runs
+`inkling_shim.py` on :8111 and unloads the model from the service on exit. The shim maps the studio's
+llama.cpp/mlx dialect onto Ollama's /v1 (model name, `enable_thinking`/`reasoning_effort` -> `reasoning_effort`,
+`reasoning_content` <-> `reasoning`, `/health`, `/props`; 404 on `/apply-template` so the studio estimates token
+counts). Entry `inkling2-mini` in models.json (backup models.json.bak-inkling). Tests:
+`tests/test_inkling_shim.py` (fake upstream).

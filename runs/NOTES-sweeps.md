@@ -86,3 +86,16 @@ per-visit eval barriers / memory accounting in long prefill, chunk sizing in the
 | 3 | 0.0004 | 0.0038 | +0.15..+0.21% | 79 MB |
 Both pass the +1% perplexity gate; floor 4 preferred. Not run yet: needle recall, 32K (RAM). Reference tail mass
 0.14 on this docs/code text, so KLD is a looser lower bound here; top-1 94-95%.
+
+## Tiered KV phase 2: pinning on a real agent chat (2026-11-21)
+`runs/chat_eval.jsonl` (32 messages, 7,223 tokens: system 141, user 260, assistant 658, tool 6,164), scored on
+the assistant turns (147 positions), exact + router prefetch, 1.0 GB budget, tiers recent 256 / q8@512 / q4@1024,
+floor 4. Reference and bf16 replay from the earlier run (runs/kld-chat-pin/ref.bin).
+| KV | mean KLD | p99 | max | top-1 | ppl change | global KV | ms/token |
+|---|---|---|---|---|---|---|---|
+| bf16 | 0 | 0 | 0 | 100% | 0 | 243 MB | 164 |
+| tiered | 0.00214 | 0.021 | 0.075 | 98.6% | -0.94% | 82 MB | 181 |
+| tiered + pin system,user | 0.00191 | 0.021 | 0.074 | 98.6% | +0.01% | 89 MB | 191 |
+Pinning cuts mean KLD 11% for 7 MB here (only ~400 of the 7.2K tokens are system/user; agent chats are mostly
+tool output). Both pass. Floor 3 and the 32K needle test were skipped (user's call: needle needs ~9 GB free).
+Tiered decode costs ~10-15% at 7K (dequantized runs per step); its gain is ~150 MB more room for experts.

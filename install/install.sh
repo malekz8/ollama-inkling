@@ -1,0 +1,75 @@
+#!/bin/zsh
+# Install the Inkling fork of Ollama as a login service BESIDE the stock Ollama.app.
+#   - copies ./ollama and build/lib/ollama to ~/.local/ollama-inkling/{bin,lib}
+#   - LaunchAgent com.locallama.ollama-inkling: `ollama serve` on 127.0.0.1:11435, same model store as stock
+#     (~/.ollama/models), started at login, restarted if it crashes
+#   - a memory watchdog in the same agent: if macOS memory pressure stays CRITICAL for 5 s it stops only the
+#     fork's model runner (the server stays up; the next request reloads)
+# Stock Ollama.app on 11434 is not touched (still auto-updates). Uninstall: install/uninstall.sh
+# Re-run after rebuilding the fork to update the installed copy. Options (env): PORT=11435 BUDGET_MB=1500
+# CTX=32768 KV=tiered.
+set -euo pipefail
+repo="${0:A:h:h}"
+dest="$HOME/.local/ollama-inkling"
+label="com.locallama.ollama-inkling"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+port="${PORT:-11435}"
+budget="${BUDGET_MB:-1500}"
+ctx="${CTX:-32768}"          # context cap (KV grows with use, so short chats stay small)
+kv="${KV:-}"                 # KV=tiered: age-tiered global-layer KV (q8/q4, system+user pinned bf16)
+
+[[ -x "$repo/ollama" ]] || { echo "build the fork first: go build -o ollama . (in $repo)" >&2; exit 1; }
+[[ -f "$repo/build/lib/ollama/mlx_metal_v4/libmlx.dylib" ]] || { echo "missing $repo/build/lib/ollama (CMake build)" >&2; exit 1; }
+if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1 && ! launchctl print "gui/$UID/$label" >/dev/null 2>&1; then
+  echo "port $port is in use by another program; pass PORT=..." >&2; exit 1
+fi
+
+launchctl bootout "gui/$UID/$label" 2>/dev/null || true
+mkdir -p "$dest/bin" "$dest/lib" "$HOME/Library/Logs"
+rm -rf "$dest/lib/ollama.new"
+cp -R "$repo/build/lib/ollama" "$dest/lib/ollama.new"
+rm -rf "$dest/lib/ollama"; mv "$dest/lib/ollama.new" "$dest/lib/ollama"
+cp "$repo/ollama" "$dest/bin/ollama.new"; mv "$dest/bin/ollama.new" "$dest/bin/ollama"
+cp "$repo/install/run-service.sh" "$dest/bin/run-service.sh"; chmod +x "$dest/bin/run-service.sh"
+git -C "$repo" rev-parse --short HEAD > "$dest/VERSION" 2>/dev/null || true
+
+cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/zsh</string><string>$dest/bin/run-service.sh</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OLLAMA_HOST</key><string>127.0.0.1:$port</string>
+    <key>OLLAMA_NOPRUNE</key><string>1</string>
+    <key>OLLAMA_MAX_LOADED_MODELS</key><string>1</string>
+    <key>OLLAMA_NUM_PARALLEL</key><string>1</string>
+    <key>OLLAMA_KEEP_ALIVE</key><string>5m</string>
+    <key>OLLAMA_INKLING_EXPERT_BUDGET_MB</key><string>$budget</string>
+    <key>OLLAMA_CONTEXT_LENGTH</key><string>$ctx</string>
+$([[ -n "$kv" ]] && echo "    <key>OLLAMA_INKLING_KV</key><string>$kv</string>")
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/ollama-inkling.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/ollama-inkling.log</string>
+</dict>
+</plist>
+PLIST
+
+launchctl bootstrap "gui/$UID" "$plist"
+for i in {1..40}; do
+  curl -sf "http://127.0.0.1:$port/api/version" >/dev/null && break
+  sleep 0.5
+done
+if curl -sf "http://127.0.0.1:$port/api/version" >/dev/null; then
+  echo "ollama-inkling $(cat "$dest/VERSION" 2>/dev/null) is serving on http://127.0.0.1:$port (expert budget $budget MB, ctx $ctx${kv:+, KV $kv})"
+  echo "  OLLAMA_HOST=127.0.0.1:$port $dest/bin/ollama run inkling2-mini:oq25e"
+  echo "  log: ~/Library/Logs/ollama-inkling.log   uninstall: $repo/install/uninstall.sh"
+else
+  echo "service did not come up; see ~/Library/Logs/ollama-inkling.log" >&2; exit 1
+fi

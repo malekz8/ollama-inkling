@@ -194,17 +194,24 @@ type Sampler struct {
 	// numCtx is the runner's context window; normalize uses it to
 	// resolve the repeat_last_n == -1 sentinel.
 	numCtx int
+
+	// think is the think-only logit bias (think.go); nil when off.
+	think                           *ThinkBias
+	thinkVec, thinkOpen, thinkClose *mlx.Array
 }
 
 type slotState struct {
 	opts          Options
 	historyLen    int
 	randomCounter uint64
+	thinking      *mlx.Array // [1,1] think gate (think.go); nil when the bias is off
 }
 
 type slotCtx struct {
 	opts    Options
 	history *mlx.Array // 2D [B, W] when penalties are configured; nil otherwise
+	think   *mlx.Array // [B,1] think gate; nil when the bias is off
+	vec     *mlx.Array // [1,V] think bias row, with think
 }
 
 // New constructs an empty sampler with no registered slots. numCtx is
@@ -270,7 +277,8 @@ func (s *Sampler) Add(seqID int, opts Options, priorTokens []int32) {
 
 	opts = opts.normalize(s.numCtx)
 	slot := &slotState{
-		opts: opts,
+		opts:     opts,
+		thinking: s.newThinkGate(priorTokens),
 	}
 
 	// Grow the pool to hold this slot's row. The pool is lazy — the first
@@ -363,6 +371,9 @@ func (s *Sampler) Remove(seqID int) {
 		return
 	}
 	delete(s.byID, seqID)
+	if slot.thinking != nil {
+		s.scope.Discard(slot.thinking)
+	}
 
 	row := slices.Index(s.slots, slot)
 	s.slots = slices.Delete(s.slots, row, row+1)
@@ -398,6 +409,7 @@ func (s *Sampler) Remove(seqID int) {
 // Free releases the pooled history tensor and resets the sampler to the
 // New-equivalent state so it may be reused.
 func (s *Sampler) Free() {
+	think := s.think
 	s.scope.Close()
 	*s = Sampler{
 		byID:        make(map[int]*slotState),
@@ -405,6 +417,7 @@ func (s *Sampler) Free() {
 		numCtx:      s.numCtx,
 		scope:       mlx.NewScope(),
 	}
+	s.SetThinkBias(think)
 }
 
 // Sample draws one token per row of logits ([B,V]); seqIDs[i] names the
@@ -456,6 +469,23 @@ func (s *Sampler) Sample(seqIDs []int, logits *mlx.Array) Result {
 	return res
 }
 
+// ctx builds a slot context with an optional think gate.
+func (s *Sampler) ctx(opts Options, history, gate *mlx.Array) *slotCtx {
+	c := &slotCtx{opts: opts, history: history}
+	if gate != nil && s.think != nil {
+		c.think = gate
+	}
+	return c
+}
+
+// withVec fills the bias row once the logits' width is known.
+func (s *Sampler) withVec(c *slotCtx, logits *mlx.Array) *slotCtx {
+	if c.think != nil {
+		c.vec = s.thinkVector(logits.Dim(logits.NumDims() - 1))
+	}
+	return c
+}
+
 // Distribution applies this slot's sampling transforms to logits without
 // mutating sampler state. Rows align with the end of the draft chain: the
 // final row is built as if every draft token had already been appended to
@@ -466,6 +496,7 @@ func (s *Sampler) Sample(seqIDs []int, logits *mlx.Array) Result {
 func (s *Sampler) Distribution(seqID int, logits *mlx.Array, draftTokens *mlx.Array) Distribution {
 	slot, logits, draftTokens := s.speculativeInputs("Distribution", seqID, logits, draftTokens)
 	rows := logits.Dim(0)
+	gate := s.chainGates(slot, draftTokens, rows)
 
 	var hist *mlx.Array
 	if slot.opts.usesHistory() {
@@ -473,12 +504,12 @@ func (s *Sampler) Distribution(seqID int, logits *mlx.Array, draftTokens *mlx.Ar
 			panic(fmt.Sprintf("sample.Sampler.Distribution: seqID %d has no history", seqID))
 		}
 		if slot.historyLen < slot.opts.RepeatLastN {
-			return s.speculativeDistributionSerial(slot, logits, draftTokens)
+			return s.speculativeDistributionSerial(slot, logits, draftTokens, gate)
 		}
 		hist = s.speculativeHistory(slot, draftTokens, rows)
 	}
 
-	return slot.distribution(&slotCtx{opts: slot.opts, history: hist}, logits)
+	return slot.distribution(s.withVec(s.ctx(slot.opts, hist, gate), logits), logits)
 }
 
 // SampleCandidates samples a proposal over model-selected unique IDs and scores
@@ -507,6 +538,7 @@ func (s *Sampler) SampleCandidates(seqID int, ids, scores *mlx.Array) (*mlx.Arra
 func (s *Sampler) SpeculativeScores(seqID int, logits *mlx.Array, draftTokens *mlx.Array) *mlx.Array {
 	slot, logits, draftTokens := s.speculativeInputs("SpeculativeScores", seqID, logits, draftTokens)
 	rows := logits.Dim(0)
+	gate := s.chainGates(slot, draftTokens, rows)
 
 	var hist *mlx.Array
 	if slot.opts.usesHistory() {
@@ -514,12 +546,12 @@ func (s *Sampler) SpeculativeScores(seqID int, logits *mlx.Array, draftTokens *m
 			panic(fmt.Sprintf("sample.Sampler.SpeculativeScores: seqID %d has no history", seqID))
 		}
 		if slot.historyLen < slot.opts.RepeatLastN {
-			return s.speculativeScoresSerial(slot, logits, draftTokens)
+			return s.speculativeScoresSerial(slot, logits, draftTokens, gate)
 		}
 		hist = s.speculativeHistory(slot, draftTokens, rows)
 	}
 
-	return slot.speculativeScores(&slotCtx{opts: slot.opts, history: hist}, logits)
+	return slot.speculativeScores(s.withVec(s.ctx(slot.opts, hist, gate), logits), logits)
 }
 
 // SampleDistribution draws from a precomputed distribution while advancing
@@ -581,6 +613,7 @@ func (s *Sampler) Commit(seqID int, tokens []int32) {
 	if !ok {
 		panic(fmt.Sprintf("sample.Sampler.Commit: seqID %d not registered", seqID))
 	}
+	s.commitThink(slot, tokens)
 	if !slot.opts.usesHistory() {
 		return
 	}
@@ -606,7 +639,7 @@ func (s *Sampler) Commit(seqID int, tokens []int32) {
 	slot.historyLen += len(tokens)
 }
 
-func (s *Sampler) speculativeDistributionSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array) Distribution {
+func (s *Sampler) speculativeDistributionSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array, gate *mlx.Array) Distribution {
 	rows := logits.Dim(0)
 	draftCount := 0
 	if draftTokens != nil {
@@ -635,13 +668,17 @@ func (s *Sampler) speculativeDistributionSerial(slot *slotState, logits *mlx.Arr
 				hist = hist.Slice(mlx.Slice(), mlx.Slice(hist.Dim(1)-slot.opts.RepeatLastN, mlx.End))
 			}
 		}
-		dists = append(dists, slot.distribution(&slotCtx{opts: slot.opts, history: hist}, rowLogits))
+		var rowGate *mlx.Array
+		if gate != nil {
+			rowGate = gate.Slice(mlx.Slice(i, i+1), mlx.Slice())
+		}
+		dists = append(dists, slot.distribution(s.withVec(s.ctx(slot.opts, hist, rowGate), rowLogits), rowLogits))
 	}
 	return ConcatenateDistributions(dists)
 }
 
-func (s *Sampler) speculativeScoresSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array) *mlx.Array {
-	return s.speculativeDistributionSerial(slot, logits, draftTokens).LogProbs(logits.Dim(logits.NumDims() - 1))
+func (s *Sampler) speculativeScoresSerial(slot *slotState, logits *mlx.Array, draftTokens *mlx.Array, gate *mlx.Array) *mlx.Array {
+	return s.speculativeDistributionSerial(slot, logits, draftTokens, gate).LogProbs(logits.Dim(logits.NumDims() - 1))
 }
 
 func (s *Sampler) speculativeHistory(slot *slotState, draftTokens *mlx.Array, rows int) *mlx.Array {
@@ -730,10 +767,11 @@ func (s *Sampler) sampleTokensUniform(slots []*slotState, opts Options, logits *
 		}
 	}
 
-	ctx := &slotCtx{opts: opts, history: hist}
+	ctx := s.withVec(s.ctx(opts, hist, s.slotGates(slots)), logits)
 	// Use the first slot to sample all rows with their shared options.
 	// canBatch routes seeded stochastic batches through per-slot sampling.
 	token := slots[0].sample(ctx, logits)
+	s.advanceThink(slots, token)
 	if !opts.usesHistory() {
 		return token
 	}
@@ -771,11 +809,12 @@ func (s *Sampler) sampleTokensSerial(slots []*slotState, logits *mlx.Array) *mlx
 			)
 		}
 
-		ctx := &slotCtx{opts: slot.opts, history: hist}
+		ctx := s.withVec(s.ctx(slot.opts, hist, slot.thinking), row)
 		perSlotTokens[i] = slot.sample(ctx, row)
 	}
 
 	token := mlx.Concatenate(perSlotTokens, 0)
+	s.advanceThink(slots, token)
 
 	if s.history != nil {
 		// For each writing slot collect its flat (row-major) pool offset
@@ -845,6 +884,13 @@ func (slot *slotState) baseScores(ctx *slotCtx, logits *mlx.Array) *mlx.Array {
 	scores := logits
 	if slot.opts.usesHistory() {
 		scores = penalty(ctx, scores)
+	}
+	if ctx.think != nil && ctx.vec != nil {
+		bias := ctx.think.Multiply(ctx.vec)
+		if scores.DType() != mlx.DTypeFloat32 {
+			scores = scores.AsType(mlx.DTypeFloat32)
+		}
+		scores = scores.Add(bias)
 	}
 	return scores
 }
