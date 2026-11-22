@@ -37,6 +37,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 		fmt.Fprintln(os.Stderr, "  /set            Set session variables")
 		fmt.Fprintln(os.Stderr, "  /show           Show model information")
 		fmt.Fprintln(os.Stderr, "  /settings       Show every session, model and server setting")
+		fmt.Fprintln(os.Stderr, "  /web on|off     Let the model search and read the web (web_search, web_fetch)")
 		fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
 		fmt.Fprintln(os.Stderr, "  /save <model>   Save your current session")
 		fmt.Fprintln(os.Stderr, "  /clear          Clear session context")
@@ -306,6 +307,24 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				opts.Messages = append(opts.Messages, newMessage)
 			}
 			fmt.Println("Cleared session context")
+			continue
+		case line == "/web" || strings.HasPrefix(line, "/web "):
+			switch strings.TrimSpace(strings.TrimPrefix(line, "/web")) {
+			case "on":
+				opts.WebTools = true
+				fmt.Println("Web tools on: the model can call web_search and web_fetch (DuckDuckGo, via the server).")
+			case "off":
+				opts.WebTools = false
+				fmt.Println("Web tools off.")
+			case "":
+				state := "off"
+				if opts.WebTools {
+					state = "on"
+				}
+				fmt.Printf("Web tools are %s. Use /web on or /web off.\n", state)
+			default:
+				fmt.Println("Usage: /web on|off")
+			}
 			continue
 		case line == "/settings" || strings.HasPrefix(line, "/settings "):
 			args := strings.Fields(line)
@@ -589,7 +608,8 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 			opts.Messages = append(opts.Messages, newMessage)
 
-			assistant, err := chat(cmd, opts)
+			turn, err := webChat(cmd, opts)
+			opts.Messages = append(opts.Messages, turn...)
 			if err != nil {
 				if strings.Contains(err.Error(), "does not support thinking") ||
 					strings.Contains(err.Error(), "invalid think value") {
@@ -597,9 +617,6 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 					continue
 				}
 				return err
-			}
-			if assistant != nil {
-				opts.Messages = append(opts.Messages, *assistant)
 			}
 		}
 	}

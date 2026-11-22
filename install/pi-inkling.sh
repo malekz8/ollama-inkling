@@ -7,9 +7,10 @@
 #
 # Pi gets its own config dir (~/.pi/inkling), so your normal ~/.pi/agent setup and keys are untouched.
 # Sandbox (sandbox-exec): writes only to the current folder, ~/.pi/inkling and temp dirs; network only to
-# localhost (no internet: no web tools, no npm installs); reads of keys and credentials are denied (~/.ssh,
-# ~/.aws, ~/.gnupg, ~/.pi/agent, ~/.config, Keychains, browser profiles, ~/.ollama). Everything else stays
-# readable so Pi can use your tools (git, python, node...). SANDBOX=0 runs without it.
+# localhost (no direct internet, no npm installs; web_search/web_fetch go through the fork's server, see
+# pi-inkling-web.ts; WEB=0 leaves them out); reads of keys and credentials are denied (~/.ssh, ~/.aws,
+# ~/.gnupg, ~/.pi/agent, ~/.config, Keychains, browser profiles, ~/.ollama). Everything else stays readable
+# so Pi can use your tools (git, python, node...). SANDBOX=0 runs without it.
 set -euo pipefail
 project="$PWD"
 model="${MODEL:-inkling2-mini:oq25e}"
@@ -19,7 +20,13 @@ command -v pi >/dev/null || { echo "pi not found: npm install -g @earendil-works
 curl -sf "http://$host/api/version" >/dev/null || { echo "the Inkling service is not running on $host (install/install.sh)" >&2; exit 1; }
 [[ "$project" == "$HOME" || "$project" == "/" ]] && { echo "run this from a project folder, not $project" >&2; exit 1; }
 
-mkdir -p "$dir"
+mkdir -p "$dir/extensions"
+# web_search / web_fetch through the fork's server (DuckDuckGo; public pages only). WEB=0 leaves them out.
+if [[ "${WEB:-1}" == 0 ]]; then
+  rm -f "$dir/extensions/inkling-web.ts"
+else
+  cp "${0:A:h}/pi-inkling-web.ts" "$dir/extensions/inkling-web.ts"
+fi
 /usr/bin/python3 -I - "$dir/models.json" "$host" "$model" <<'EOF'
 import json, sys
 path, host, model = sys.argv[1:]
@@ -33,7 +40,7 @@ json.dump({"providers": {"inkling": {
 EOF
 
 args=(--provider inkling --model "$model" "$@")
-export PI_CODING_AGENT_DIR="$dir" PI_OFFLINE=1 PI_TELEMETRY=0
+export PI_CODING_AGENT_DIR="$dir" PI_OFFLINE=1 PI_TELEMETRY=0 INKLING_HOST="$host"
 if [[ "${SANDBOX:-1}" == 0 ]]; then
   exec pi "${args[@]}"
 fi

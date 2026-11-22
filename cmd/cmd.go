@@ -46,6 +46,7 @@ import (
 	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/inklingweb"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
@@ -1860,6 +1861,9 @@ type runOptions struct {
 	ShowConnect    bool
 	Decision       bool
 	Questions      *api.SystemOneQuestions
+	// WebTools offers the model web_search and web_fetch (/web on); the
+	// calls run through the server's /api/inkling/web_* endpoints.
+	WebTools bool
 }
 
 func (r runOptions) Copy() runOptions {
@@ -1914,6 +1918,7 @@ func (r runOptions) Copy() runOptions {
 		ShowConnect:    r.ShowConnect,
 		Decision:       r.Decision,
 		Questions:      r.Questions,
+		WebTools:       r.WebTools,
 	}
 }
 
@@ -2041,6 +2046,7 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	var fullResponse strings.Builder
 	var thinkTagOpened bool = false
 	var thinkTagClosed bool = false
+	var toolCalls []api.ToolCall
 
 	role := "assistant"
 
@@ -2078,10 +2084,12 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		// about to finish some tool calls)
 		fullResponse.WriteString(content)
 
-		if response.Message.ToolCalls != nil {
-			toolCalls := response.Message.ToolCalls
-			if len(toolCalls) > 0 {
-				fmt.Print(renderToolCalls(toolCalls, false))
+		if calls := response.Message.ToolCalls; len(calls) > 0 {
+			toolCalls = append(toolCalls, calls...)
+			if opts.WebTools {
+				fmt.Print(renderWebToolCalls(calls))
+			} else {
+				fmt.Print(renderToolCalls(calls, false))
 			}
 		}
 
@@ -2101,6 +2109,9 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		Format:   json.RawMessage(opts.Format),
 		Options:  opts.Options,
 		Think:    opts.Think,
+	}
+	if opts.WebTools {
+		req.Tools = inklingweb.Tools()
 	}
 
 	if opts.KeepAlive != nil {
@@ -2136,7 +2147,12 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		latest.Summary()
 	}
 
-	return &api.Message{Role: role, Thinking: thinkingContent.String(), Content: fullResponse.String()}, nil
+	message := &api.Message{Role: role, Thinking: thinkingContent.String(), Content: fullResponse.String()}
+	if opts.WebTools {
+		// The tool round needs the calls (and the thinking) in the history.
+		message.ToolCalls = toolCalls
+	}
+	return message, nil
 }
 
 func generate(cmd *cobra.Command, opts runOptions) error {

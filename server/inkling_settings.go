@@ -60,5 +60,6 @@ func (s *Server) InklingSettingsHandler(c *gin.Context) {
 		resp.Settings = append(resp.Settings, api.InklingSetting{Group: "service", Name: name, Value: value, Source: src, Help: v.Description})
 	}
 	resp.Settings = append(resp.Settings, inkling2.Settings(params)...)
+	resp.Settings = append(resp.Settings, inklingWebSetting())
 	c.JSON(http.StatusOK, resp)
 }
