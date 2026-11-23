@@ -38,7 +38,15 @@ func TestExpertMask(t *testing.T) {
 // The ring keeps the last expertEventsForwards decode forwards, returns
 // those after since (the most recent limit of them), counts prefill forwards
 // only in their totals and reports when forwards after since are gone.
+// alwaysRecord turns the idle pause off for a test.
+func alwaysRecord(t testing.TB) {
+	old := expertEventsIdle
+	expertEventsIdle = 0
+	t.Cleanup(func() { expertEventsIdle = old })
+}
+
 func TestExpertEventsRing(t *testing.T) {
+	alwaysRecord(t)
 	c := &expertCache{experts: 128, topK: 2, passes: 1}
 	c.pf = newPrefetcher(c, defaultPrefetchConfig())
 	ev := newExpertEvents(c)
@@ -129,7 +137,55 @@ func TestExpertEventsRing(t *testing.T) {
 // events on and off (exact and threshold, with prefetch, decode steps,
 // grouped and short prefills, partly and fully resident layers). Its records
 // add up to the cache counters, and their expert sets are consistent.
+// Nobody reading: decode visits are not recorded (no copies, no extra sync),
+// but the decode and prefill totals still add up. A read starts recording
+// from the next forward; idle again, it stops.
+func TestExpertEventsPauseWhenUnwatched(t *testing.T) {
+	old := expertEventsIdle
+	expertEventsIdle = 50 * time.Millisecond
+	t.Cleanup(func() { expertEventsIdle = old })
+	c := &expertCache{experts: 128, topK: 2, passes: 1}
+	c.pf = newPrefetcher(c, defaultPrefetchConfig())
+	ev := newExpertEvents(c)
+	s := &expertSlots{cache: c, layer: 0, expertSlot: make([]int, 128)}
+	for i := range s.expertSlot {
+		s.expertSlot[i] = -1
+	}
+	c.layers = []*expertSlots{s}
+	forward := uint64(0)
+	step := func() bool {
+		forward++
+		ev.beginForward(forward, 1)
+		rec := ev.decoding()
+		ev.visit(s, 0, 1, []int32{3, 4}, []float32{0.5, 0.5}, nil, []int32{3, 4}, 2, 0)
+		ev.closeVisit()
+		ev.endForward(1)
+		return rec
+	}
+	if step() || step() {
+		t.Fatal("recorded with no reader")
+	}
+	first := ev.snapshot(0, 0, false)
+	if len(first.Records) != 0 || first.Decode.Forwards != 2 || first.Decode.Routes != 4 || first.Decode.Misses != 4 {
+		t.Fatalf("unwatched: %d records, decode %+v", len(first.Records), first.Decode)
+	}
+	if !step() {
+		t.Fatal("not recording right after a read")
+	}
+	if got := ev.snapshot(first.Forward, 0, false); len(got.Records) != 1 || got.Records[0].Forward != 3 {
+		t.Fatalf("watched: %+v", got.Records)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if step() {
+		t.Fatal("still recording after the idle time")
+	}
+	if got := ev.snapshot(0, 0, false); got.Decode.Forwards != 4 || len(got.Records) != 1 {
+		t.Fatalf("after idle: decode %+v, %d records", got.Decode, len(got.Records))
+	}
+}
+
 func TestExpertEventsBitIdentical(t *testing.T) {
+	alwaysRecord(t)
 	dir := t.TempDir()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
@@ -246,4 +302,103 @@ func checkFeed(t *mlxtest.T, name string, m *targetModel, feed api.InklingExpert
 	if feed.Mode == "threshold" && !full && skipped == 0 {
 		t.Fatalf("%s: threshold mode skipped nothing", name)
 	}
+}
+
+// benchToken builds an Inkling-shaped cache (24 layers, 48 visits, 128
+// experts, top-8, 45 resident per layer, 6 predictions per visit) and returns
+// one decode token's worth of recorder calls.
+func benchToken(b *testing.B) (*expertEvents, func(forward uint64)) {
+	c := &expertCache{experts: 128, topK: 8, passes: 3}
+	c.pf = newPrefetcher(c, defaultPrefetchConfig())
+	ev := newExpertEvents(c)
+	var plan []int // layer of each visit: 6, then 12 looped 3x, then 6
+	for l := range 6 {
+		plan = append(plan, l)
+	}
+	for range 3 {
+		for l := 6; l < 18; l++ {
+			plan = append(plan, l)
+		}
+	}
+	for l := 18; l < 24; l++ {
+		plan = append(plan, l)
+	}
+	for l := range 24 {
+		s := &expertSlots{cache: c, layer: l, expertSlot: make([]int, 128)}
+		for i := range s.expertSlot {
+			s.expertSlot[i] = -1
+			if (i*7+l)%128 < 45 {
+				s.expertSlot[i] = i
+			}
+		}
+		c.layers = append(c.layers, s)
+	}
+	for v := range plan {
+		t := &prefetchTarget{}
+		t.sets[recallQueued] = make([]bool, 128)
+		for k := range 6 {
+			t.sets[recallQueued][(v*11+k*17)%128] = true
+		}
+		c.pf.targets[v] = t
+	}
+	ids := make([]int32, 8)
+	w := []float32{0.3, 0.2, 0.15, 0.1, 0.1, 0.07, 0.05, 0.03}
+	keep := []bool{true, true, true, true, true, true, true, false}
+	fetched := []fetchedExpert{{staged: &stagedEntry{}}, {}, {}}
+	return ev, func(forward uint64) {
+		ev.beginForward(forward, 1)
+		for v, l := range plan {
+			c.visit = v
+			for k := range ids {
+				ids[k] = int32((int(forward)*13 + v*5 + k*29) % 128)
+			}
+			need := slices.Compact(sortedCopy(ids[:7]))
+			ev.visit(c.layers[l], v/24, 1, ids, w, keep, need, 3, 1)
+			ev.loaded([]int{int(ids[0]), int(ids[1]), int(ids[2])}, fetched, 2*time.Millisecond)
+			ev.closeVisit()
+		}
+		ev.endForward(1)
+	}
+}
+
+// BenchmarkExpertEventsToken: the recorder's CPU time per decode token, while
+// watched (records built and committed) and unwatched (totals only).
+func BenchmarkExpertEventsToken(b *testing.B) {
+	for _, watched := range []bool{false, true} {
+		name := map[bool]string{false: "unwatched", true: "watched"}[watched]
+		b.Run(name, func(b *testing.B) {
+			old := expertEventsIdle
+			expertEventsIdle = time.Hour // never read: paused
+			if watched {
+				expertEventsIdle = 0
+			}
+			defer func() { expertEventsIdle = old }()
+			_, token := benchToken(b)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				token(uint64(i + 1))
+			}
+		})
+	}
+}
+
+// BenchmarkExpertEventsPoll: one studio poll (the last 2 decode forwards,
+// resident=0) built and encoded, as the runner serves it.
+func BenchmarkExpertEventsPoll(b *testing.B) {
+	old := expertEventsIdle
+	expertEventsIdle = 0
+	defer func() { expertEventsIdle = old }()
+	ev, token := benchToken(b)
+	for f := range uint64(300) {
+		token(f + 1)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var size int
+	for range b.N {
+		data, _ := json.Marshal(ev.snapshot(298, 64, false))
+		size = len(data)
+	}
+	b.ReportMetric(float64(size), "bytes/poll")
 }

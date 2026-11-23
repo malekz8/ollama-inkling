@@ -19,10 +19,29 @@ Experts panel. Code: `mlxrunner/model/inkling2/expert_events.go` (ring), `mlxrun
     response size goes away. The top-level `resident` is always sent.
 - Env `OLLAMA_INKLING_EXPERT_EVENTS` is on by default; `0` turns it off and the endpoint answers `available: false`.
   `/api/inkling/settings` lists it in the debug group.
+- **Only while watched.** Decode visits are recorded only within 10 s of the last read of the feed. With no reader
+  (the studio's Experts panel closed, or its Live switch off) a forward only adds to the `decode`/`prefill` totals:
+  no records, no copies, no extra routing sync. Reading starts recording from the next forward, so the first poll
+  after a pause has no new records. `OLLAMA_INKLING_EXPERT_EVENTS=always` records without readers (checks, tests).
 - Cost: one record per visit (48 per token on the real model) is built on the CPU from data the visit already reads
   back. A layer that holds all 128 experts adds one routing sync per decode visit. Outputs are bit-identical with the
   feed on and off (test `TestExpertEventsBitIdentical`). The ring holds 1,024 decode forwards, about 5 MB.
 - Fast mode records no visits (it never reads routing on the CPU), so `records` stays empty there.
+- Measured cost (2026-11-22, M5, `go test -bench ExpertEvents`, Inkling-shaped: 48 visits, top-8, 128 experts):
+  - Watched: 16.7 µs of CPU per decode token. Unwatched (paused): 3.2 µs per token, counters only. A real
+    token takes ~135 ms, so both are below 0.02%.
+  - One poll of the last 2 forwards: 117 µs to build and encode (45.7 KB with `resident=0`). That is 0.5 ms
+    per second at the studio's 4 Hz, on an HTTP goroutine, not the model's.
+  - Threshold and exact modes (prefetch on) read routing back anyway, so recording adds no GPU sync. The
+    exception is a layer that holds all 128 experts.
+  - Real weights, end to end (2026-11-22, `runs/expert_events_bench.py`, raw rows in
+    `runs/expert_events_bench_20261122.json`, kept locally: runs/ outputs are not tracked):
+    - Setup: oQ4e, threshold 0.08, prefetch on, 1000 MB expert budget (all the RAM gate allowed), 128 greedy
+      tokens, 3 interleaved rounds.
+    - Unwatched decode: 5.73 tok/s median (5.69–5.78). Watched with a 4 Hz poller: 5.69 tok/s median
+      (5.61–5.78), -0.7%, inside the run-to-run spread.
+    - Outputs were byte-identical in all 6 runs.
+    - Polls took 1.2 ms median (37 ms worst) and 24 KB each.
 
 ## Polling
 ```js

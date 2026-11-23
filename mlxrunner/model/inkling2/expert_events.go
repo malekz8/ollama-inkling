@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -25,6 +26,12 @@ import (
 // already, except at fully resident layers of a decode forward, where it
 // evaluates the routing (the results are unchanged, as with the route
 // trace). Fast mode records no visits.
+//
+// Nobody watching, nothing recorded: decode visits are recorded only while a
+// reader has asked for the feed within the last expertEventsIdle (the studio
+// polls several times a second while its Experts panel is open). Until then,
+// and again once the panel closes or its live switch is off, a forward only
+// adds to the totals, so the feed costs no extra GPU sync or copy.
 
 const (
 	envExpertEvents = "OLLAMA_INKLING_EXPERT_EVENTS"
@@ -37,12 +44,19 @@ const (
 	eventMaxExperts = 128
 )
 
+// expertEventsIdle is how long after the last read the recorder keeps
+// recording decode visits; 0 records always (tests, and the env value
+// "always").
+var expertEventsIdle = 10 * time.Second
+
 // expertEventsEnabled reads OLLAMA_INKLING_EXPERT_EVENTS: on unless 0,
-// false or off.
+// false or off; "always" also records while nobody reads the feed.
 func expertEventsEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(envExpertEvents))) {
 	case "0", "false", "off", "no":
 		return false
+	case "always":
+		expertEventsIdle = 0
 	}
 	return true
 }
@@ -142,10 +156,13 @@ type expertEvents struct {
 	c *expertCache
 
 	// Model goroutine only.
-	decode  bool
+	decode  bool // the running forward is a decode forward
+	record  bool // ... and its visits are recorded (someone reads the feed)
 	cur     eventForward
 	open    *expertEvent // the running visit's record, nil outside decode visits
 	pending eventTotals  // the running forward's counters
+
+	watchedAt atomic.Int64 // unix nanoseconds of the last read
 
 	mu       sync.Mutex
 	ring     []eventForward
@@ -172,12 +189,22 @@ func (ev *expertEvents) beginForward(forward uint64, tokensPerSeq int) {
 		return
 	}
 	ev.decode = tokensPerSeq <= eventDecodeTokens
+	ev.record = ev.decode && ev.watched()
 	ev.cur = eventForward{forward: forward}
 	ev.open, ev.pending = nil, eventTotals{}
 }
 
 // decoding reports whether the running forward records visits.
-func (ev *expertEvents) decoding() bool { return ev != nil && ev.decode }
+func (ev *expertEvents) decoding() bool { return ev != nil && ev.record }
+
+// watched reports whether a reader asked for the feed recently enough to
+// record (always when expertEventsIdle is 0).
+func (ev *expertEvents) watched() bool {
+	if expertEventsIdle <= 0 {
+		return true
+	}
+	return time.Since(time.Unix(0, ev.watchedAt.Load())) < expertEventsIdle
+}
 
 // visit records a synced visit before its reads: ids and w are the true
 // top-k of every row (w as the model computed them), keep marks the routes
@@ -190,7 +217,7 @@ func (ev *expertEvents) visit(s *expertSlots, pass, rows int, ids []int32, w []f
 	ev.pending.routes += uint64(len(ids))
 	ev.pending.misses += uint64(misses)
 	ev.pending.dropped += uint64(dropped)
-	if !ev.decode {
+	if !ev.record {
 		return
 	}
 	c := ev.c
@@ -244,7 +271,7 @@ func (ev *expertEvents) fullyResident(s *expertSlots, pass, rows int, read func(
 	if ev == nil {
 		return
 	}
-	if !ev.decode {
+	if !ev.record {
 		ev.pending.routes += uint64(rows * ev.c.topK)
 		return
 	}
@@ -317,7 +344,7 @@ func (ev *expertEvents) endForward(tokens int) {
 	t.dropped += ev.pending.dropped
 	t.loads += ev.pending.loads
 	t.readWait += ev.pending.readWait
-	if ev.decode {
+	if ev.record {
 		if ev.held == len(ev.ring) {
 			ev.evicted = ev.ring[ev.head].forward
 		}
@@ -354,6 +381,7 @@ const (
 // recent) and the state at the latest forward. withResident adds every
 // record's resident_ids.
 func (ev *expertEvents) snapshot(since uint64, limit int, withResident bool) api.InklingExpertsResponse {
+	ev.watchedAt.Store(time.Now().UnixNano())
 	c := ev.c
 	if limit <= 0 {
 		limit = defaultEventsLimit
