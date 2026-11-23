@@ -86,7 +86,7 @@ for i in {1..40}; do
 done
 if curl -sf "http://127.0.0.1:$port/api/version" >/dev/null; then
   echo "ollama-inkling $(cat "$dest/VERSION" 2>/dev/null) is serving on http://127.0.0.1:$port (expert budget $budget MB, ctx $ctx${kv:+, KV $kv}${web:+, web $web}${nvfp4:+, NVFP4 $nvfp4})"
-  echo "  OLLAMA_HOST=127.0.0.1:$port $dest/bin/ollama run inkling2-mini:oq25e"
+  echo "  OLLAMA_HOST=127.0.0.1:$port $dest/bin/ollama run inkling2-mini:oq4e"
   echo "  log: ~/Library/Logs/ollama-inkling.log   uninstall: $repo/install/uninstall.sh"
 else
   echo "service did not come up; see ~/Library/Logs/ollama-inkling.log" >&2; exit 1

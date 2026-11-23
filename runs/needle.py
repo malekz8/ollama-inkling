@@ -139,7 +139,7 @@ def main():
     ap.add_argument("--floors", default="4,3", help="tiered floor bits to test after bf16")
     ap.add_argument("--no-bf16", action="store_true", help="skip the bf16 run")
     ap.add_argument("--binary", default="runs/inkling-kld.new")
-    ap.add_argument("--model", default="inkling2-mini:oq25e")
+    ap.add_argument("--model", default="inkling2-mini:oq4e")
     ap.add_argument("--budget-mb", type=float, default=2500)
     ap.add_argument("--max-new", type=int, default=16)
     ap.add_argument("--out", default="runs/needle")

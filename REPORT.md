@@ -1,10 +1,11 @@
-# Inkling-2-Mini on a 16 GB Mac: fork report (2026-11-21)
+# Inkling-2-Mini on a 16 GB Mac: fork report (2026-11-21, oQ4e and web tools 2026-11-22)
 
 Fork of Ollama v0.40.17, branch `inkling-ssd` (`6ed5c90`..HEAD).
-Model: `mlx-community/Inkling-2-Mini-oQ2.5e-mtp` (11.5 GB on disk; 26.4B total, 3.4B active; 128 experts x
-24 layers, top-8; layers 6-17 run 3 times per token). Imported as `inkling2-mini:oq25e` (default mode),
-`inkling2-mini:oq25e-exact` and `inkling2-mini:oq25e-mtp` (with the bundled drafter). Measurements: `runs/NOTES-sweeps.md`. Design details: `INKLING.md`,
-`PREFETCH-DESIGN.md`.
+Models: `mlx-community/Inkling-2-Mini-oQ4e-mtp` (default since 2026-11-22; 16.85 GB; NVFP4 experts in layers 0-19,
+affine 4-bit in 20-23; imported as `inkling2-mini:oq4e`, `:oq4e-exact`, `:oq4e-mtp`) and
+`mlx-community/Inkling-2-Mini-oQ2.5e-mtp` (11.5 GB; `inkling2-mini:oq25e`, `:oq25e-exact`, `:oq25e-mtp`). 26.4B total,
+3.4B active; 128 experts x 24 layers, top-8; layers 6-17 run 3 times per token. Measurements: `runs/NOTES-sweeps.md`
+(oQ2.5e), `runs/NOTES-oq4e.md` (oQ4e). Design details: `INKLING.md`, `PREFETCH-DESIGN.md`.
 
 ## Features
 
@@ -25,12 +26,13 @@ Model: `mlx-community/Inkling-2-Mini-oQ2.5e-mtp` (11.5 GB on disk; 26.4B total, 
 | 13 | Thinking-only penalties: 46 overthinking-marker tokens at -2, only inside `<\|content_thinking\|>` (generic sampler gate, speculation-aware) | done, on by default | markers/100 thinking words 2.31 -> 1.43 and 3.95 -> 2.37; code prompt finished in 425 tokens instead of hitting 1000; answers outside thinking byte-identical |
 | 14 | MTP drafting: bundled DSpark drafter imported (`inkling2-mini:oq25e-mtp`) | done, optional tag | acceptance ~0.5; only +3% decode at 1.2 GB (each verify row pulls more experts off the SSD) |
 | 15 | Installed beside stock Ollama: LaunchAgent on 127.0.0.1:11435 with a runner watchdog, uninstall script | done, installed | stock Ollama.app on 11434 untouched |
-| 17 | oQ4e (NVFP4 experts in layers 0-19, affine 4-bit in 20-23) in the oQ loader and the SSD cache; `OLLAMA_INKLING_NVFP4=act\|weight` | done, tiny-model tests only | mixed NVFP4/affine tiny model bit-identical through the cache; imported as `inkling2-mini:oq4e`, `:oq4e-exact`, `:oq4e-mtp`; real-weight runs not done yet |
-| 18 | Web tools: `/api/inkling/web_search` (DuckDuckGo, no key) and `/api/inkling/web_fetch` (public pages only); `/web on` in `ollama run`, studio shim, Pi extension | done, not in the installed service yet | live search and fetch on a scratch server; CLI loop and shim tested against fakes |
+| 17 | oQ4e (NVFP4 experts in layers 0-19, affine 4-bit in 20-23) in the oQ loader and the SSD cache; `OLLAMA_INKLING_NVFP4=act\|weight` | done, default | exact: 4.0% lower perplexity than oQ2.5e (NLL 0.7499 vs 0.7909); service setting (2750 MB, threshold 0.08, prefetch N 4): 135 ms/token, +0.9% vs exact, MLX peak 4.7 GB; `act` beats weight-only by 0.4% |
+| 19 | Prefetch N from the expert size (4 for experts over 4 MB, else 8), and the scheduler sizes oQ loads by what stays resident (not the 15 GB of files) | done | oQ4e: same speed as N 8 with 35-50% fewer SSD reads and 1.9-2.6 GB less peak |
+| 18 | Web tools: `/api/inkling/web_search` (DuckDuckGo, no key) and `/api/inkling/web_fetch` (public pages only); `/web on` in `ollama run`, studio shim, Pi extension | done, installed | oQ4e on the service answered a current-version question by itself (search, fetch, cited URL) through the studio shim and through Pi in its sandbox |
 | 16 | qwenara studio entry (the author's local coding-agent UI, not in this repo) `inkling2-mini` (threshold / mtp / exact) through `serve-inkling-ollama.sh` + `inkling_shim.py` | done | studio-shaped streaming request: thinking, tool call, tool-result round all correct |
 
-Typical speed today (1.2-2 GB expert budget, limited by free RAM with apps open): decode 7.6-8.6 tok/s,
-prefill ~94 tok/s. Bigger budgets cut SSD reads sharply (simulated: 2.5 GB -> 67 fetches/token, 5.5 GB -> 25).
+Typical speed today (oQ4e, service budget 2750 MB, Chrome closed): 135 ms/token teacher-forced (~7.4 tok/s),
+MLX peak 4.7 GB; a web-search answer (search + fetch + answer, ~4.9K prompt tokens) took ~2 min including the load.
 
 ## How to test
 
@@ -45,14 +47,14 @@ GOFLAGS=-mod=mod GOPROXY=off GOTOOLCHAIN=local go test ./mlx/ ./mlxrunner/ ./mlx
 
 **Use the installed service (127.0.0.1:11435; loads on the first request, unloads after 5 min idle)**
 ```
-OLLAMA_HOST=127.0.0.1:11435 ~/.local/ollama-inkling/bin/ollama run inkling2-mini:oq25e       # or :oq25e-mtp, :oq25e-exact
+OLLAMA_HOST=127.0.0.1:11435 ~/.local/ollama-inkling/bin/ollama run inkling2-mini:oq4e        # or :oq4e-mtp, :oq4e-exact, :oq25e (oQ2.5e)
 ```
 It has a fixed 2.5 GB expert budget (since 2026-11-22; was 1.5) and no RAM gate of its own (its watchdog stops the model runner after 5 s of
 critical pressure), so check free RAM (~6 GB needed) before a long session. Log: `~/Library/Logs/ollama-inkling.log`.
 Settings: re-run `install/install.sh` with `BUDGET_MB=`, `CTX=`, `KV=tiered`, `PORT=`; remove with `install/uninstall.sh`.
 In the chat, `/settings` lists every session, model and service setting (each `OLLAMA_INKLING_*` variable with its
 effective value, default, source and whether the current setup uses it); `/settings kv` shows one group. Over HTTP:
-`curl -s 127.0.0.1:11435/api/inkling/settings` (or POST `{"model": "inkling2-mini:oq25e"}`).
+`curl -s 127.0.0.1:11435/api/inkling/settings` (or POST `{"model": "inkling2-mini:oq4e"}`).
 
 **In qwenara studio** (the author's local agent UI, not in this repo): `MODEL=inkling2-mini ./start.sh`, or pick "Inkling-2-Mini" in the
 model picker (mode threshold, mtp or exact). Shim tests: `python3 -I -m unittest discover -s tests -p 'test_inkling_shim.py'`.
@@ -67,7 +69,7 @@ Penalties: `OLLAMA_INKLING_THINK_BIAS=-2|off`, `OLLAMA_INKLING_THINK_MARKERS=pap
 **A scratch test server (separate port, its own watchdog; check free RAM first: ~2.5 GB + budget + 2.5 GB margin)**
 ```
 zsh runs/guarded_serve.sh 11502 1500 threshold runs/serve.log     # port, expert budget MB, mode, log
-OLLAMA_HOST=127.0.0.1:11502 ./ollama run inkling2-mini:oq25e      # in another terminal
+OLLAMA_HOST=127.0.0.1:11502 ./ollama run inkling2-mini:oq4e       # in another terminal
 ```
 The launcher stops only its own server after 5 s of critical memory pressure. Stop it with Ctrl-C.
 Options are environment variables set before the launcher, for example:
@@ -78,7 +80,7 @@ Options are environment variables set before the launcher, for example:
 
 **Measure quality vs exact (KLD tool; has its own RAM gate)**
 ```
-runs/inkling-kld -text runs/eval_text.txt -budget-mb 1500 -out runs/kld-eval -ref runs/kld-eval/ref.bin \
+runs/inkling-kld -model inkling2-mini:oq25e -text runs/eval_text.txt -budget-mb 1500 -out runs/kld-eval -ref runs/kld-eval/ref.bin \
   -policies threshold:weight:0.08,exact -prefetch off,router
 ```
 Add `-dry-run` to see the gate and plan without loading. Long context / tiered KV:
@@ -93,25 +95,17 @@ python3 -I runs/trace_tools.py all runs/trace-eval.bin runs/trace-calib.bin
 python3 -I runs/trace_tools.py simulate runs/trace-eval.bin --calib runs/trace-calib.bin --budget-mb 1500,4000
 ```
 
-## oQ4e and web tools: where it stopped (2026-11-22)
-Done: loader + cache support (`08dfffa`), web tools (`c67372a`), installer keeps installed settings (`70d9fed`);
-oQ4e downloaded (all shard sha256s matched), imported as three tags, source shards deleted (the store copy is
-what runs; `~/models/Inkling-2-Mini-oQ4e-mtp/mtp.safetensors` is kept for the draft tag). Not done:
-1. **Reinstall the service** (`install/install.sh`; it keeps budget 2750, ctx 32768, KV tiered). Until then the
-   installed build can neither load oQ4e nor answer the web endpoints; the studio launcher defaults to
-   `--quant oq25e` and the shim and the Pi launcher leave the web tools out on that build.
-2. **Quality and tuning on real weights** (one run at a time; compare with the oQ2.5e reference in
-   `runs/kld-eval`: exact NLL 0.7909 over 1528 positions at a 2000 MB budget):
-   `runs/inkling-kld -model inkling2-mini:oq4e -text runs/eval_text.txt -budget-mb 2000 -out runs/kld-oq4e -policies weight:0.05,weight:0.08,weight:0.12 -prefetch router`
-   then the same exact run with `OLLAMA_INKLING_NVFP4=weight` (keep the mode with the lower NLL), prefetch N
-   4/8/12 and budgets 2000/2750/3500 as free RAM allows. Expect slower decode than oQ2.5e at the same budget:
-   ~45% fewer resident experts and ~1.5-1.8x the bytes per miss.
-3. Then make oq4e the default (studio `QUANT`, `pi-inkling.sh`, `cmd/inkling-kld -model`), check `/web on`
-   end to end, and record results in `runs/NOTES-oq4e.md`.
+## Web tools
+`/web on` in `ollama run`; on by default in the studio shim (`WEB=0 ./serve-inkling-ollama.sh` turns them off) and in
+`install/pi-inkling.sh` (`WEB=0`). Server: `curl -s 127.0.0.1:11435/api/inkling/web_search -d '{"query": "..."}'`,
+`.../web_fetch -d '{"url": "https://..."}'`. Backend: `WEB=duckduckgo|ollama|off install/install.sh` (ollama is the
+cloud search and needs credits). Clients older than the service just do not offer the tools.
 
 ## Next steps
 
 1. **Demo project** in the studio with Inkling as the agent (set aside for another session).
+1b. **oQ4e: budget 3500 MB** (refused by the RAM gate with 9.16 GB reclaimable) and the 8K tiered-KV gate on oQ4e
+   are not measured; `runs/NOTES-oq4e.md` has the commands' shape.
 2. **Bigger expert budget**: measure 3-5 GB budgets with apps closed. It is the largest remaining speed lever,
    and it is also what MTP needs to pay off.
 3. **Tiered KV on by default?** The 8K perplexity gate and the pinning check pass; the 32K needle test was skipped

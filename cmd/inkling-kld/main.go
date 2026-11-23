@@ -75,7 +75,7 @@ type options struct {
 
 func main() {
 	var o options
-	flag.StringVar(&o.model, "model", "inkling2-mini:oq25e", "model name in the local Ollama store")
+	flag.StringVar(&o.model, "model", "inkling2-mini:oq4e", "model name in the local Ollama store")
 	flag.StringVar(&o.text, "text", "", "text file to score; a line holding only %%% starts a new document")
 	flag.StringVar(&o.chat, "chat", "", "chat JSONL file instead of -text: one message {role, content[, tool_name, thinking, score]} per line, rendered with the Inkling 2 template; scores -score-role messages")
 	flag.StringVar(&o.scoreRole, "score-role", "assistant", "with -chat: role of the scored messages (only those with \"score\": true if any line sets it)")

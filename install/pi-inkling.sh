@@ -3,7 +3,7 @@
 #
 #   cd ~/code/myproject && ~/path/to/ollama-inkling/install/pi-inkling.sh          # interactive
 #   pi-inkling.sh -p "add a --verbose flag to main.py"                               # one-shot; args go to pi
-#   MODEL=inkling2-mini:oq25e-mtp pi-inkling.sh                                      # another tag
+#   MODEL=inkling2-mini:oq25e pi-inkling.sh                                          # another tag (oQ2.5e)
 #
 # Pi gets its own config dir (~/.pi/inkling), so your normal ~/.pi/agent setup and keys are untouched.
 # Sandbox (sandbox-exec): writes only to the current folder, ~/.pi/inkling and temp dirs; network only to
@@ -13,7 +13,7 @@
 # so Pi can use your tools (git, python, node...). SANDBOX=0 runs without it.
 set -euo pipefail
 project="$PWD"
-model="${MODEL:-inkling2-mini:oq25e}"
+model="${MODEL:-inkling2-mini:oq4e}"
 host="${INKLING_HOST:-127.0.0.1:11435}"
 dir="$HOME/.pi/inkling"
 command -v pi >/dev/null || { echo "pi not found: npm install -g @earendil-works/pi-coding-agent" >&2; exit 1; }
@@ -33,7 +33,8 @@ fi
 /usr/bin/python3 -I - "$dir/models.json" "$host" "$model" <<'EOF'
 import json, sys
 path, host, model = sys.argv[1:]
-ids = ["inkling2-mini:oq25e", "inkling2-mini:oq25e-mtp", "inkling2-mini:oq25e-exact"]
+ids = ["inkling2-mini:oq4e", "inkling2-mini:oq4e-mtp", "inkling2-mini:oq4e-exact",
+       "inkling2-mini:oq25e", "inkling2-mini:oq25e-mtp", "inkling2-mini:oq25e-exact"]
 if model not in ids:
     ids.append(model)
 json.dump({"providers": {"inkling": {
