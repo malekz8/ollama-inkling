@@ -30,6 +30,7 @@ import (
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/model/inkling2"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -75,6 +76,11 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 	var tensorBytes int64
 	for _, layer := range modelManifest.TensorLayers() {
 		tensorBytes += layer.Size
+	}
+	// Inkling oQ checkpoints with the SSD expert cache keep most expert banks
+	// on disk; count what they hold in memory instead.
+	if resident, ok := inkling2.ResidentBytes(modelManifest); ok {
+		tensorBytes = resident
 	}
 	c.memory.Store(uint64(tensorBytes))
 
