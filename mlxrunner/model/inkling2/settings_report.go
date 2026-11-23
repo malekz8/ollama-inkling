@@ -217,6 +217,7 @@ func Settings(params map[string]any) []api.InklingSetting {
 	}
 	expert(dbg, envRouteLogEvery, strconv.Itoa(cfg.RouteLogEvery), strconv.Itoa(def.RouteLogEvery), "tokens between route log lines").Unused = firstNonEmpty(noCache, every)
 	expert(dbg, envRouteTrace, off(cfg.RouteTrace), "off", "binary routing trace file").Unused = noCache
+	expert(dbg, envExpertEvents, onOff(cfg.Events), "on", "live per-token expert events at /api/inkling/experts (0 turns off)").Unused = noCache
 	add(dbg, envMemLog, onOff(memLog), "off", "1 logs memory per forward")
 	rows := make([]api.InklingSetting, len(out))
 	for i, s := range out {

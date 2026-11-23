@@ -15,7 +15,7 @@ var allSettingEnvs = []string{
 	envPrefetch, envPrefetchN, envPrefetchDepth, envPrefetchMB, envPrefetchCooc,
 	envKV, envKVRecent, envKVQ8, envKVQ4, envKVFloor, envKVBlock, envKVGroup, envKVPin, envKVPinMax,
 	envThinkBias, envThinkMarkers, envMLXCacheMB, envPrefillScratch,
-	envRouteLog, envRouteLogEvery, envRouteTrace, envMemLog,
+	envRouteLog, envRouteLogEvery, envRouteTrace, envExpertEvents, envMemLog,
 }
 
 func clearSettingEnvs(t *testing.T) {

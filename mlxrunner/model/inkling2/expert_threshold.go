@@ -207,6 +207,7 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 	}
 	slices.Sort(need)
 	need = slices.Compact(need)
+	c.events.visit(s, pass, rows, ids, w, keep, need, misses, dropped)
 	c.pf.observe(s, ids, w, rows, need, scores)
 	if dropped == 0 {
 		if s.fits(need) {

@@ -146,9 +146,10 @@ type expertCache struct {
 	visit int
 	pf    *prefetcher
 
-	log   *routeLog
-	trace *routeTrace
-	hook  func(routeEvent)
+	log    *routeLog
+	trace  *routeTrace
+	events *expertEvents // live expert event feed (expert_events.go), nil when off
+	hook   func(routeEvent)
 
 	// checkInPlace (tests) counts slot writes that moved a bank's buffer.
 	checkInPlace bool
@@ -176,6 +177,9 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, c textConfig) *ex
 		cache.cfg.Prefetch.N = cfg.Prefetch.N
 	}
 	cache.pf = newPrefetcher(cache, cfg.Prefetch)
+	if cfg.Events {
+		cache.events = newExpertEvents(cache)
+	}
 	// Every slot fill allocates host-to-GPU buffers. Without a cap the
 	// allocator keeps the freed buffers, and over a long run they pushed macOS
 	// to critical memory pressure. Cap the pool (OLLAMA_INKLING_MLX_CACHE_MB).
@@ -298,6 +302,7 @@ func (c *expertCache) attach(m *targetModel) error {
 // reads finished and starts reading new ones.
 func (c *expertCache) beginForward(tokensPerSeq int) {
 	c.forwards++
+	c.events.beginForward(c.forwards, tokensPerSeq)
 	c.pf.beginForward()
 	c.drain(false)
 	if c.cfg.Mode == expertModeFast {
@@ -318,6 +323,7 @@ func (c *expertCache) endForward(hidden *mlx.Array, tokens int) *mlx.Array {
 	c.stats.Forwards++
 	c.statsMu.Unlock()
 	c.pf.endForward(tokens)
+	c.events.endForward(tokens)
 	if c.log != nil {
 		c.log.tokens += tokens
 		c.log.forwards++
@@ -667,6 +673,7 @@ func (c *expertCache) setPolicy(mode expertMode, fast fastPolicy, threshold thre
 	c.statsMu.Unlock()
 	c.store.bytesRead.Store(0)
 	c.store.reads.Store(0)
+	c.events.reset()
 	if c.trace != nil {
 		c.trace.mode = mode
 	}

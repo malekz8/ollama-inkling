@@ -2436,6 +2436,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.GET("/api/ps", s.PsHandler)
 	r.GET("/api/inkling/settings", s.InklingSettingsHandler)
 	r.POST("/api/inkling/settings", s.InklingSettingsHandler)
+	r.GET("/api/inkling/experts", s.InklingExpertsHandler)
 	r.POST("/api/inkling/web_search", s.InklingWebSearchHandler)
 	r.POST("/api/inkling/web_fetch", s.InklingWebFetchHandler)
 	r.POST("/api/generate", s.withInferenceRequestLogging("/api/generate", s.GenerateHandler)...)

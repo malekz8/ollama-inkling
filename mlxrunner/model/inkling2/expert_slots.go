@@ -252,6 +252,13 @@ func (s *expertSlots) forward(e routedExperts, flat, logits *mlx.Array, pass, to
 		}
 		c.countRoutes(rows*e.topK, 0)
 		s.traceRoutes(pass, c.fast, indices, weights, nil)
+		if !c.fast {
+			c.events.fullyResident(s, pass, rows, func() ([]int32, []float32) {
+				idArray, weightArray := indices.AsType(mlx.DTypeInt32), weights.AsType(mlx.DTypeFloat32)
+				mlx.Eval(idArray, weightArray)
+				return idArray.Ints(), weightArray.Floats()
+			})
+		}
 		out = e.combine(flat, mlx.Take(s.Map, indices, 0), weights, grouped)
 	case c.fast && c.cfg.FastPolicy != fastSubstitute:
 		// The true top-k with absent experts weighted 0. Their slot id is a
@@ -283,6 +290,7 @@ func (s *expertSlots) forward(e routedExperts, flat, logits *mlx.Array, pass, to
 		out = s.exactForward(e, flat, selection, logits, pass, grouped)
 	}
 	c.pf.flush()
+	c.events.closeVisit()
 	s.setMarker(out)
 	return out
 }
@@ -328,7 +336,7 @@ func (s *expertSlots) exactForward(e routedExperts, flat, selection, logits *mlx
 	idArray := indices.AsType(mlx.DTypeInt32)
 	scores := c.pf.routerScores(c.visit)
 	var weightArray *mlx.Array
-	if c.pf.active() {
+	if c.pf.active() || c.events.decoding() {
 		weightArray = weights.AsType(mlx.DTypeFloat32)
 	}
 	evalWith([]*mlx.Array{idArray}, append(scores, weightArray))
@@ -353,7 +361,11 @@ func (s *expertSlots) exactForward(e routedExperts, flat, selection, logits *mlx
 		c.trace.add(s.layer, pass, false, ids, w, resident, keep)
 	}
 	if weightArray != nil {
-		c.pf.observe(s, ids, weightArray.Floats(), rows, need, scores)
+		w := weightArray.Floats()
+		c.events.visit(s, pass, rows, ids, w, nil, need, misses, 0)
+		c.pf.observe(s, ids, w, rows, need, scores)
+	} else {
+		c.events.visit(s, pass, rows, ids, nil, nil, need, misses, 0)
 	}
 	if s.fits(need) {
 		s.load(need)
@@ -421,10 +433,12 @@ func (s *expertSlots) load(need []int32) {
 	}
 	start := time.Now()
 	fetched, err := c.fetchExperts(s.layer, missing)
-	c.addReadWait(time.Since(start))
+	wait := time.Since(start)
+	c.addReadWait(wait)
 	if err != nil {
 		panic(fmt.Sprintf("Inkling2 expert cache: %v", err))
 	}
+	c.events.loaded(missing, fetched, wait)
 	// Nothing queued may still read the bank, or the writes would copy it.
 	// The routing just synchronized, so this wait is short.
 	if !s.idle() {

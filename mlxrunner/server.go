@@ -114,6 +114,30 @@ func Execute(args []string) error {
 		}
 	})
 
+	// The Inkling expert event feed (EXPERT-EVENTS.md). The model goroutine
+	// commits records under the feed's own lock, so this does not wait for
+	// the MLX thread.
+	mux.HandleFunc("GET /v1/inkling/experts", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		resp := api.InklingExpertsResponse{}
+		feed, ok := runner.Model.(interface {
+			ExpertEvents(since uint64, limit int, withResident bool) (api.InklingExpertsResponse, bool)
+		})
+		if !ok {
+			resp.Note = "the loaded model has no expert event feed"
+		} else {
+			q := r.URL.Query()
+			since, _ := strconv.ParseUint(q.Get("since"), 10, 64)
+			limit, _ := strconv.Atoi(q.Get("limit"))
+			if resp, ok = feed.ExpertEvents(since, limit, q.Get("resident") != "0"); !ok {
+				resp = api.InklingExpertsResponse{Note: "no SSD expert cache, or OLLAMA_INKLING_EXPERT_EVENTS=0"}
+			}
+		}
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			slog.Error("Failed to encode response", "error", err)
+		}
+	})
+
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "POST":

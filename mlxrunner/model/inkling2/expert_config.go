@@ -108,6 +108,8 @@ type expertCacheConfig struct {
 	RouteTrace string
 	// Prefetch configures next-visit expert prefetch (expert_prefetch.go).
 	Prefetch prefetchConfig
+	// Events keeps the live expert event feed (expert_events.go).
+	Events bool
 }
 
 type fastPolicy int
@@ -141,7 +143,7 @@ func (p fastPolicy) String() string {
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig()}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):
@@ -250,6 +252,7 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 	}
 	cfg.RouteLog = os.Getenv(envRouteLog)
 	cfg.RouteTrace = os.Getenv(envRouteTrace)
+	cfg.Events = expertEventsEnabled()
 	if cfg.Prefetch.Predictor, err = parsePrefetchPredictor(os.Getenv(envPrefetch)); err != nil {
 		return cfg, false, err
 	}

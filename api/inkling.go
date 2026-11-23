@@ -41,3 +41,114 @@ func (c *Client) InklingSettings(ctx context.Context, model string) (*InklingSet
 	}
 	return &resp, nil
 }
+
+// InklingExpertsResponse is the live expert event feed of a loaded Inkling
+// model with the SSD expert cache: GET /api/inkling/experts?since=<forward>
+// on the server (proxied from the runner's GET /v1/inkling/experts). Records
+// cover decode forwards only; prefill forwards add to Prefill. Schema and an
+// example: EXPERT-EVENTS.md.
+type InklingExpertsResponse struct {
+	Available bool   `json:"available"`
+	Model     string `json:"model,omitempty"` // set by the server
+	Note      string `json:"note,omitempty"`
+
+	Forward   uint64 `json:"forward"` // latest finished forward (decode or prefill)
+	Since     uint64 `json:"since"`
+	Oldest    uint64 `json:"oldest"`    // oldest decode forward the ring still holds
+	Capacity  int    `json:"capacity"`  // decode forwards the ring holds
+	Truncated bool   `json:"truncated"` // decode forwards after since are missing (limit or ring wrap)
+
+	Layers    int                  `json:"layers"`
+	Experts   int                  `json:"experts"`
+	TopK      int                  `json:"top_k"`
+	Passes    int                  `json:"passes"`
+	Mode      string               `json:"mode"` // exact, threshold or fast
+	Threshold string               `json:"threshold,omitempty"`
+	Prefetch  string               `json:"prefetch"`
+	Plan      []InklingExpertVisit `json:"plan"`  // (layer, pass) of each visit index
+	Slots     []int                `json:"slots"` // expert slots per layer
+
+	PrefillTokens uint64              `json:"prefill_tokens"`
+	Decode        InklingExpertTotals `json:"decode"`
+	Prefill       InklingExpertTotals `json:"prefill"`
+
+	Records       []InklingExpertRecord `json:"records"`
+	Stats         *InklingExpertStats   `json:"stats,omitempty"`
+	Resident      [][]int               `json:"resident"` // per layer: resident expert ids after Forward
+	ResidentCount []int                 `json:"resident_count"`
+}
+
+// InklingExpertVisit is one MoE visit of the execution plan.
+type InklingExpertVisit struct {
+	Layer int `json:"layer"`
+	Pass  int `json:"pass"`
+}
+
+// InklingExpertTotals are cumulative counters of decode or prefill forwards.
+type InklingExpertTotals struct {
+	Forwards   uint64 `json:"forwards"`
+	Tokens     uint64 `json:"tokens"`
+	Routes     uint64 `json:"routes"`
+	Hits       uint64 `json:"hits"`
+	Misses     uint64 `json:"misses"`
+	Dropped    uint64 `json:"dropped"`
+	Loads      uint64 `json:"loads"`
+	ReadWaitUS int64  `json:"read_wait_us"`
+}
+
+// InklingExpertRecord is one (decode forward, MoE visit). Expert sets are
+// ascending id lists.
+type InklingExpertRecord struct {
+	Forward uint64 `json:"forward"`
+	Tokens  int    `json:"tokens"` // tokens of the forward (rows x tokens per row)
+	Visit   int    `json:"visit"`
+	Layer   int    `json:"layer"`
+	Pass    int    `json:"pass"`
+	Rows    int    `json:"rows"`
+
+	IDs []int     `json:"ids"` // row 0's chosen experts, heaviest first
+	W   []float32 `json:"w"`   // row 0's normalized weights (sum 1)
+
+	ChosenIDs     []int `json:"chosen_ids"`             // chosen by any row
+	ResidentIDs   []int `json:"resident_ids,omitempty"` // the layer's residency before the visit's reads
+	HitIDs        []int `json:"hit_ids"`                // chosen and resident
+	LoadedIDs     []int `json:"loaded_ids"`             // chosen, not resident, read into slots
+	PrefetchedIDs []int `json:"prefetched_ids"`         // loaded from the prefetch staging pool
+	WaitedIDs     []int `json:"waited_ids"`             // loaded by an on-demand SSD read
+	SkippedIDs    []int `json:"skipped_ids"`            // chosen, not resident, dropped by the threshold rule
+	PredictedIDs  []int `json:"predicted_ids"`          // queued for prefetch for this visit
+	WastedIDs     []int `json:"wasted_ids"`             // predicted but not used by this visit
+
+	Routes     int   `json:"routes"`
+	Hits       int   `json:"hits"`
+	Misses     int   `json:"misses"`
+	Dropped    int   `json:"dropped"`
+	Loads      int   `json:"loads"`
+	ReadWaitUS int64 `json:"read_wait_us"`
+}
+
+// InklingExpertStats is a copy of the runner's expert cache counters taken
+// at the end of forward AtForward (cumulative since load).
+type InklingExpertStats struct {
+	AtForward         uint64  `json:"at_forward"`
+	Mode              string  `json:"mode"`
+	Tokens            uint64  `json:"tokens"`
+	Forwards          uint64  `json:"forwards"`
+	Routes            uint64  `json:"routes"`
+	Hits              uint64  `json:"hits"`
+	Misses            uint64  `json:"misses"`
+	HitRate           float64 `json:"hit_rate"`
+	Loads             uint64  `json:"loads"`
+	Dropped           uint64  `json:"dropped"`
+	DroppedMass       float64 `json:"dropped_mass"`
+	TokenVisits       uint64  `json:"token_visits"`
+	Reads             int64   `json:"reads"`
+	BytesRead         int64   `json:"bytes_read"`
+	ReadWaitUS        int64   `json:"read_wait_us"`
+	Slots             int     `json:"slots"`
+	SlotBytes         int64   `json:"slot_bytes"`
+	PrefetchReads     uint64  `json:"prefetch_reads"`
+	PrefetchServed    uint64  `json:"prefetch_served"`
+	PrefetchWasted    uint64  `json:"prefetch_wasted"`
+	PrefetchCancelled uint64  `json:"prefetch_cancelled"`
+}
