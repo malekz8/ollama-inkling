@@ -99,6 +99,10 @@ func prefillSnapshotOffsets(length int) []int {
 // last full batch in addition to the usual periodic and terminal captures.
 func (s *cacheSession) scheduleGenerationSnapshots() {
 	offsets := prefillSnapshotOffsets(len(s.inputs))
+	resume := 0
+	if len(offsets) > 0 {
+		resume = offsets[len(offsets)-1] // the pre-thinking capture
+	}
 	for i := len(s.prefill) - 1; i >= 0; i-- {
 		start := 0
 		if i > 0 {
@@ -106,9 +110,11 @@ func (s *cacheSession) scheduleGenerationSnapshots() {
 		}
 		if end := s.prefill[i]; end-start == prefillChunkSizeAt(start) {
 			offsets = append(offsets, end)
+			resume = end // aligned prefill restores only at full batches
 			break
 		}
 	}
+	s.cache.resumeOffset = resume
 	s.schedulePrefillSnapshots(offsets)
 }
 

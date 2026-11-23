@@ -836,3 +836,26 @@ func TestAdmissionPrefersRestorablePrefillWidth(t *testing.T) {
 		}
 	}
 }
+
+// An agent's next turn resumes at the latest prompt's last full prefill batch;
+// cold-history eviction must leave that one checkpoint alone.
+func TestColdEvictionKeepsResumeCheckpoint(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		c := nativeRetentionHistory()
+		defer c.close()
+		c.resumeOffset = 4
+		old := c.activePath[1].snapshotBytes()
+		reclaimColdHistory([]*prefixCache{c}, nil, 4*old, nil)
+		if len(c.activePath) < 2 || c.activePath[1].endOffset != 4 {
+			t.Fatalf("evicted the resume checkpoint; path ends %v", func() (ends []int) {
+				for _, n := range c.activePath {
+					ends = append(ends, n.endOffset)
+				}
+				return
+			}())
+		}
+		if _, matched := findBestMatch(c.root, c.key(effectiveKeyTokens([]int32{1, 2, 3, 4}, nil))); matched != 4 {
+			t.Fatalf("resume prefix matched %d, want 4", matched)
+		}
+	})
+}

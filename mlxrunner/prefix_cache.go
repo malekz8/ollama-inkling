@@ -55,6 +55,16 @@ type prefixCache struct {
 	// their own slot; trie keys pack each token with its look-ahead (see key).
 	draftLookahead int
 	alignPrefill   bool
+
+	// resumeOffset is where the latest generation request's next turn can
+	// resume: an agent re-sends the prompt with the reply re-rendered (its
+	// thinking dropped), so the next prompt diverges right after this one,
+	// and with aligned prefill it can only restore at a full-batch boundary.
+	// Cold-history eviction (compression feedback, headroom trimming) keeps
+	// this one checkpoint of the active path; evicting it re-prefilled every
+	// agent turn from token 0 on a 16 GB Mac (Inkling: ~170 MB of sliding
+	// window state). The frontier and idle slots yield as before.
+	resumeOffset int
 }
 
 // pendingSnapshot is a snapshot scheduled to be taken during prefill.
@@ -792,7 +802,7 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int)
 	var oldest *trieNode
 	for _, c := range caches {
 		walkNodes(c.root, func(n *trieNode) bool {
-			if n.parent == nil || len(n.children) > 1 || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] {
+			if n.parent == nil || len(n.children) > 1 || len(c.activePath) == 0 || n == c.activePath[len(c.activePath)-1] || c.isResumeCheckpoint(n) {
 				return true
 			}
 			if len(n.children) == 1 {
@@ -838,6 +848,12 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int)
 		owner, oldest, idleSelected = c, n, true
 	}
 	return owner, oldest, idleSelected
+}
+
+// isResumeCheckpoint reports whether n is the checkpoint the active
+// conversation's next turn resumes from (see prefixCache.resumeOffset).
+func (c *prefixCache) isResumeCheckpoint(n *trieNode) bool {
+	return c.resumeOffset > 0 && n.endOffset == c.resumeOffset && slices.Contains(c.activePath, n)
 }
 
 func evictColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int) bool {
