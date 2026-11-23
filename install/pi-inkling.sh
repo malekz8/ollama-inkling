@@ -22,7 +22,10 @@ curl -sf "http://$host/api/version" >/dev/null || { echo "the Inkling service is
 
 mkdir -p "$dir/extensions"
 # web_search / web_fetch through the fork's server (DuckDuckGo; public pages only). WEB=0 leaves them out.
-if [[ "${WEB:-1}" == 0 ]]; then
+# A service built before the web tools has no /api/inkling/web_*: leave them out there too.
+has_web=$(curl -sf "http://$host/api/inkling/settings" | grep -c '"OLLAMA_INKLING_WEB"' || true)
+if [[ "${WEB:-1}" == 0 || "$has_web" == 0 ]]; then
+  [[ "$has_web" == 0 && "${WEB:-1}" != 0 ]] && echo "note: the service on $host has no web tools; reinstall it (install/install.sh)" >&2
   rm -f "$dir/extensions/inkling-web.ts"
 else
   cp "${0:A:h}/pi-inkling-web.ts" "$dir/extensions/inkling-web.ts"

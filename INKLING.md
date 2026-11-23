@@ -324,3 +324,40 @@ llama.cpp/mlx dialect onto Ollama's /v1 (model name, `enable_thinking`/`reasonin
 `reasoning_content` <-> `reasoning`, `/health`, `/props`; 404 on `/apply-template` so the studio estimates token
 counts). Entry `inkling2-mini` in models.json (backup models.json.bak-inkling). Tests:
 `tests/test_inkling_shim.py` (fake upstream).
+
+## oQ4e: NVFP4 experts (2026-11-22)
+`mlx-community/Inkling-2-Mini-oQ4e-mtp` (16.85 GB, rev 3eea042751) keeps the publisher's NVFP4 experts in layers
+0-19 and requantizes the MXFP8 experts of layers 20-23 to affine 4-bit g64; attention, embeddings and head are
+affine 8-bit as in oQ2.5e (so the resident non-expert weights stay ~1.8 GB). Both expert formats are 4.5 bits:
+~4.48 MB per expert per layer (oQ2.5e: ~2.5-3.5 MB), so a budget holds ~45% fewer experts and each miss reads
+~1.5-1.8x the bytes. mtp.safetensors is byte-identical to oQ2.5e's (sha256 7c3b6513...).
+- Layout: `model.layers.N.mlp.experts.{w13,w2}.{weight (U32), scales (U8 = E4M3, one per 16 inputs),
+  global_scale (F32 [128])}`, no biases. The importer's MLX pattern fuses weight + scales into one blob and keeps
+  `global_scale` as its own blob (`create/inkling_oq_test.go`).
+- oMLX's global scale is amax * 2688 / outer_scale_denominator (`omlx/patches/inkling2/oq_virtual.py`), applied
+  after the matmul as global_scale / 2688. Loading it as the publisher bank with Maxima = global scale and
+  Denominator = 2688 keeps the publisher's outer scale (activation_max * amax / (denominator * 1536)) and its
+  4-over-6 activation quantization, so the tuned NVFP4 kernels and the fused gate/up epilogue are reused.
+  `OLLAMA_INKLING_NVFP4=weight` runs the banks as MLX weight-only nvfp4 on BF16 activations instead (how oMLX runs
+  oQ4e). Code: `weights_oq.go` (`oqNVFP4Experts`), `nvfp4_oq.go`, `experts.go` (`WeightOnly`).
+- SSD cache: an NVFP4 bank's third per-expert part is the global scale (4 bytes) instead of affine biases; slot
+  banks keep it as a [slots] array updated in place with the slot (`expert_store.go`, `expert_cache.go`
+  `slotBank`, `expert_slots.go`). Mixed NVFP4/affine tiny model: exact cache bit-identical to resident in both
+  modes, prefetch off and router (`nvfp4_oq_test.go`).
+
+## Web tools (2026-11-22)
+Ollama's own web search (`/api/experimental/web_search`, cloud) now needs usage credits on the signed-in account
+("Add usage credits to use web search" on the free plan), so the fork has its own:
+- `POST /api/inkling/web_search {"query", "max_results"}` -> `{"results": [{"title", "url", "content"}]}` from
+  DuckDuckGo's HTML endpoint (no key); `POST /api/inkling/web_fetch {"url", "max_chars"}` -> `{"title", "url",
+  "content", "links", "truncated"}`: public pages only (loopback, private, link-local, CGNAT and multicast
+  addresses are refused at connect time, also after redirects and DNS rebinding), 4 MB body cap, HTML reduced to
+  text with headings, lists and table rows kept, 8000 characters by default. `OLLAMA_INKLING_WEB=duckduckgo|
+  ollama|off` (ollama: the cloud proxy). Code: `inklingweb/`, `server/inkling_web.go`.
+- `ollama run`: `/web on|off`. The CLI offers both tools, runs the calls through the server and continues;
+  at most 4 tool rounds, the last request goes without tools (`cmd/inkling_web.go`).
+- qwenara studio shim: adds the tools unless the studio defines tools of those names, runs web calls itself and
+  continues in the same response (stream and non-stream); a round that mixes web and studio calls returns only
+  the studio's calls; the studio sees `[web_search] query` lines in the reasoning. `--no-web` / `WEB=0`.
+- Pi: `install/pi-inkling-web.ts`, copied into `~/.pi/inkling/extensions` by `pi-inkling.sh` (`WEB=0` removes
+  it); it calls the server, so the sandbox stays localhost-only.
