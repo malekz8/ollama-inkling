@@ -588,3 +588,29 @@ func TestPrefetchLatency(t *testing.T) {
 		})
 	})
 }
+
+func TestPrefetchNFollowsExpertSize(t *testing.T) {
+	for _, tc := range []struct {
+		bytes float64
+		want  int
+	}{{2.5e6, 8}, {3.5e6, 8}, {4.48e6, 4}} {
+		if got := prefetchNFor(tc.bytes); got != tc.want {
+			t.Errorf("prefetchNFor(%g) = %d, want %d", tc.bytes, got, tc.want)
+		}
+	}
+	t.Setenv(envExpertBudget, "100")
+	t.Setenv(envPrefetchN, "")
+	if cfg, _, err := loadExpertCacheConfig(nil); err != nil || cfg.Prefetch.NSet {
+		t.Fatalf("unset N: NSet %v, %v", cfg.Prefetch.NSet, err)
+	}
+	t.Setenv(envPrefetchN, "6")
+	if cfg, _, err := loadExpertCacheConfig(nil); err != nil || !cfg.Prefetch.NSet || cfg.Prefetch.N != 6 {
+		t.Fatalf("N=6: %+v, %v", cfg.Prefetch, err)
+	}
+	if s, err := ParsePrefetchSetting("router", 0, 0); err != nil || s.cfg.NSet {
+		t.Fatalf("router: %+v, %v", s.cfg, err)
+	}
+	if s, err := ParsePrefetchSetting("router:4", 0, 0); err != nil || !s.cfg.NSet || s.cfg.N != 4 {
+		t.Fatalf("router:4: %+v, %v", s.cfg, err)
+	}
+}

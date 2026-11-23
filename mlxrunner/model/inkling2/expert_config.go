@@ -281,6 +281,7 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 			*setting.dst = n
 		}
 	}
+	cfg.Prefetch.NSet = os.Getenv(envPrefetchN) != ""
 	return cfg, cfg.BudgetBytes > 0, nil
 }
 

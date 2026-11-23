@@ -75,8 +75,11 @@ func parsePrefetchPredictor(s string) (prefetchPredictor, error) {
 
 type prefetchConfig struct {
 	Predictor prefetchPredictor
-	// N bounds each predictor's guess per target visit.
-	N int
+	// N bounds each predictor's guess per target visit. NSet records that N
+	// was given (OLLAMA_INKLING_PREFETCH_N or an evaluation spec); otherwise
+	// the cache picks it from the expert size (prefetchNFor).
+	N    int
+	NSet bool
 	// Depth is the number of visits ahead that are predicted.
 	Depth int
 	// PoolBytes caps the staging pool (entries and free buffers).
@@ -94,6 +97,19 @@ type prefetchConfig struct {
 // and the co-occurrence predictor wasted more reads than they saved.
 func defaultPrefetchConfig() prefetchConfig {
 	return prefetchConfig{Predictor: prefetchRouter, N: 8, Depth: 1, PoolBytes: 128e6, DecayTokens: 128}
+}
+
+// Each wrong guess costs one expert read, so larger experts want fewer
+// guesses. oQ4e (2026-11-22, 4.5 MB experts, 2000 MB budget, threshold 0.08):
+// N 4 ran as fast as N 8 (147 ms/token) with 390 instead of 593 MB read per
+// token and 1.85 GB less MLX peak; N 12 was slower. oQ2.5e (2.5-3.5 MB) keeps 8.
+const largeExpertBytes = 4e6
+
+func prefetchNFor(meanExpertBytes float64) int {
+	if meanExpertBytes > largeExpertBytes {
+		return 4
+	}
+	return 8
 }
 
 func (p prefetchConfig) String() string {
@@ -115,7 +131,7 @@ func (p PrefetchSetting) String() string { return p.cfg.String() }
 func ParsePrefetchSetting(spec string, n, depth int) (PrefetchSetting, error) {
 	cfg := defaultPrefetchConfig()
 	if n > 0 {
-		cfg.N = n
+		cfg.N, cfg.NSet = n, true
 	}
 	if depth > 0 {
 		cfg.Depth = depth
@@ -135,6 +151,9 @@ func ParsePrefetchSetting(spec string, n, depth int) (PrefetchSetting, error) {
 				return PrefetchSetting{}, fmt.Errorf("prefetch %q: N and depth are integers >= 1", spec)
 			}
 			*dst = v
+			if i == 0 {
+				cfg.NSet = true
+			}
 		}
 	}
 	return PrefetchSetting{cfg: cfg}, nil
@@ -149,8 +168,12 @@ func (m *targetModel) SetExpertPrefetch(p PrefetchSetting) error {
 	pf := m.experts.pf
 	pf.reset()
 	pool, warm, decay := pf.cfg.PoolBytes, pf.cfg.CoocPath, pf.cfg.DecayTokens
+	n := pf.cfg.N
 	pf.cfg = p.cfg
 	pf.cfg.PoolBytes, pf.cfg.CoocPath, pf.cfg.DecayTokens = pool, warm, decay
+	if !p.cfg.NSet {
+		pf.cfg.N = n // the size-based default the cache picked at load
+	}
 	pf.pool.capacity = pool
 	pf.reset()
 	return nil

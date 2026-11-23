@@ -167,6 +167,14 @@ func newExpertCache(cfg expertCacheConfig, store *expertStore, c textConfig) *ex
 		scope: mlx.NewScope(), buffers: map[int64]*sync.Pool{},
 	}
 	cache.stats.Mode = cfg.Mode.String()
+	if !cfg.Prefetch.NSet && len(store.layers) > 0 {
+		var total int64
+		for _, l := range store.layers {
+			total += l.bytes()
+		}
+		cfg.Prefetch.N = prefetchNFor(float64(total) / float64(len(store.layers)))
+		cache.cfg.Prefetch.N = cfg.Prefetch.N
+	}
 	cache.pf = newPrefetcher(cache, cfg.Prefetch)
 	// Every slot fill allocates host-to-GPU buffers. Without a cap the
 	// allocator keeps the freed buffers, and over a long run they pushed macOS

@@ -109,7 +109,7 @@ func Settings(params map[string]any) []api.InklingSetting {
 		noPrefetch = "prefetch is off"
 	}
 	expert(pf, envPrefetch, cfg.Prefetch.Predictor.String(), def.Prefetch.Predictor.String(), "preload the next visit's experts: off, router, cooc or both").Unused = unless("expert mode is fast", cfg.Mode == expertModeFast)
-	expert(pf, envPrefetchN, strconv.Itoa(cfg.Prefetch.N), strconv.Itoa(def.Prefetch.N), "experts preloaded per visit").Unused = noPrefetch
+	expert(pf, envPrefetchN, strconv.Itoa(cfg.Prefetch.N), strconv.Itoa(def.Prefetch.N), "experts preloaded per visit; unset: 8, or 4 for experts over 4 MB (oQ4e)").Unused = noPrefetch
 	expert(pf, envPrefetchDepth, strconv.Itoa(cfg.Prefetch.Depth), strconv.Itoa(def.Prefetch.Depth), "visits ahead to predict").Unused = noPrefetch
 	expert(pf, envPrefetchMB, formatMB(cfg.Prefetch.PoolBytes), formatMB(def.Prefetch.PoolBytes), "RAM for preloaded experts").Unused = noPrefetch
 	coocUnused := noPrefetch
