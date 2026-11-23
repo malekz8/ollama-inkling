@@ -28,6 +28,18 @@ type Parser interface {
 	HasThinkingSupport() bool
 }
 
+// ProgressReporter is an optional Parser extension for parsers that hold
+// output back (a tool call is sent only once its JSON is complete).
+type ProgressReporter interface {
+	// Pending describes what the parser holds back after the last Add: the
+	// phase ("think", "text" or "tool"), the tool name when known, and the
+	// number of characters held.
+	Pending() (phase, tool string, chars int)
+	// Truncated reports a tool call dropped because the stream ended inside
+	// it (the output limit), with its name and the characters it had.
+	Truncated() (tool string, chars int, ok bool)
+}
+
 type ParserConstructor func() Parser
 
 type ParserRegistry struct {

@@ -164,6 +164,9 @@ type ChatCompletionChunk struct {
 	Choices           []ChunkChoice `json:"choices"`
 	Usage             *Usage        `json:"usage,omitempty"`
 	Timings           *Timings      `json:"timings,omitempty"`
+	// Progress is an Ollama extension: heartbeats while the model works on
+	// something it cannot stream yet (prefill, a tool call being written).
+	Progress *api.GenerationProgress `json:"x_progress,omitempty"`
 }
 
 // TODO (https://github.com/ollama/ollama/issues/5259): support []string, []int and [][]int
@@ -390,6 +393,7 @@ func toChunk(id string, r api.ChatResponse, includeRole bool) ChatCompletionChun
 			Delta:    Delta{Role: role, Content: content, ToolCalls: toolCalls, Reasoning: r.Message.Thinking},
 			Logprobs: logprobs,
 		}},
+		Progress: r.Progress,
 	}
 }
 
@@ -412,6 +416,7 @@ func ToStreamChunks(id string, r api.ChatResponse, includeRole bool) []ChatCompl
 	contentOrToolCallsChunk.Created = reasoningChunk.Created
 	contentOrToolCallsChunk.Choices[0].Delta.Reasoning = ""
 	contentOrToolCallsChunk.Choices[0].Logprobs = nil
+	contentOrToolCallsChunk.Progress = nil
 
 	return []ChatCompletionChunk{
 		reasoningChunk,

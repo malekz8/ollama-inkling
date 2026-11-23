@@ -108,7 +108,8 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 			chatResponse.Message.Content == "" &&
 			chatResponse.Message.Thinking == "" &&
 			len(chatResponse.Message.ToolCalls) == 0 &&
-			len(chatResponse.Logprobs) == 0
+			len(chatResponse.Logprobs) == 0 &&
+			chatResponse.Progress == nil
 
 		if !isEmptyTrailer {
 			includeRole := !w.firstChunkSent

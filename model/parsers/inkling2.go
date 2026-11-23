@@ -71,6 +71,10 @@ type inkling2Parser struct {
 	callIndex        int
 	suppressThinking bool
 	structured       bool
+
+	truncated      bool // the stream ended inside a tool call
+	truncatedTool  string
+	truncatedChars int
 }
 
 func init() {
@@ -126,6 +130,22 @@ func (p *inkling2Parser) StructuredOutputFrames(prompt string) *model.Structured
 	return frames
 }
 
+func (p *inkling2Parser) Pending() (phase, tool string, chars int) {
+	switch p.mode {
+	case inklingTool:
+		return "tool", p.name, len(p.buffer)
+	case inklingModel:
+		return "tool", "", len(p.buffer) // a frame header still being written
+	case inklingThought:
+		return "think", "", len(p.buffer)
+	}
+	return "text", "", len(p.buffer)
+}
+
+func (p *inkling2Parser) Truncated() (tool string, chars int, ok bool) {
+	return p.truncatedTool, p.truncatedChars, p.truncated
+}
+
 func (*inkling2Parser) PreservedTokens() []string {
 	return []string{inklingModel, inklingText, inklingThought, inklingTool, inklingToolText, inklingToolError, inklingEnd, inklingEndSample}
 }
@@ -158,6 +178,9 @@ func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCal
 				var raw json.RawMessage
 				err := json.NewDecoder(strings.NewReader(p.buffer)).Decode(&raw)
 				if err == io.EOF || (err == io.ErrUnexpectedEOF && strings.HasPrefix(strings.TrimSpace(p.buffer), "{")) {
+					if err == io.ErrUnexpectedEOF {
+						p.truncated, p.truncatedTool, p.truncatedChars = true, p.name, len(p.buffer)
+					}
 					p.buffer = ""
 					break
 				}

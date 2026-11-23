@@ -3373,6 +3373,13 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 		var parserErr error
 
+		// Heartbeats: a streaming client gets a progress response whenever
+		// nothing was sent for a while (prefill, a tool call the parser holds
+		// back), so it can show progress and its disconnect is noticed.
+		reporter, _ := builtinParser.(parsers.ProgressReporter)
+		beat := newChatHeartbeat(req.Stream == nil || *req.Stream)
+		go beat.run(ctx, ch, req.Model)
+
 		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
 		err := r.Completion(ctx, llm.CompletionRequest{
 			Prompt:          prompt,
@@ -3410,6 +3417,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 			}
 
+			if builtinParser == nil {
+				beat.observe("text", "", 0)
+			}
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
 
@@ -3426,9 +3436,24 @@ func (s *Server) ChatHandler(c *gin.Context) {
 					toolCalls[i].ID = toolCallId()
 				}
 				res.Message.ToolCalls = toolCalls
+				if reporter != nil {
+					phase, tool, chars := reporter.Pending()
+					beat.observe(phase, tool, chars)
+					if r.Done {
+						if tool, chars, ok := reporter.Truncated(); ok {
+							res.Progress = &api.GenerationProgress{Phase: "tool", Tool: tool, Chars: chars, Truncated: true}
+						}
+					}
+				} else {
+					beat.observe("text", "", 0)
+				}
 
 				if res.Message.Content != "" || res.Message.Thinking != "" || len(res.Message.ToolCalls) > 0 || r.Done || len(res.Logprobs) > 0 {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser output", "parser", parserName, "content", content, "thinking", thinking, "toolCalls", toolCalls, "done", r.Done)
+					beat.sent()
+					if r.Done {
+						beat.stop()
+					}
 					ch <- res
 				} else {
 					slog.Log(ctx, logutil.LevelTrace, "builtin parser empty output", "parser", parserName)
@@ -3475,8 +3500,13 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				}
 			}
 
+			beat.sent()
+			if r.Done {
+				beat.stop()
+			}
 			ch <- res
 		})
+		beat.stop()
 		if parserErr != nil {
 			ch <- gin.H{"error": parserErr.Error()}
 			return

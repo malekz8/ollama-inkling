@@ -1840,3 +1840,32 @@ func TestResponsesMiddlewareZstd(t *testing.T) {
 		})
 	}
 }
+
+func TestChatWriter_StreamProgressChunks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	writer := &ChatWriter{stream: true, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: context.Writer}}
+
+	for _, r := range []api.ChatResponse{
+		{Model: "m", Message: api.Message{Content: "Hi"}},
+		{Model: "m", Progress: &api.GenerationProgress{Phase: "tool", Tool: "write", Chars: 900}},
+		{Model: "m", Done: true, DoneReason: "length", Progress: &api.GenerationProgress{Phase: "tool", Tool: "write", Chars: 4000, Truncated: true}},
+	} {
+		data, _ := json.Marshal(r)
+		if _, err := writer.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frames := sseDataFrames(recorder.Body.String())
+	// content, heartbeat, truncation (not dropped as an empty trailer), finish, [DONE]
+	if len(frames) != 5 {
+		t.Fatalf("got %d frames:\n%s", len(frames), recorder.Body.String())
+	}
+	if !strings.Contains(frames[1], `"x_progress":{"phase":"tool","tool":"write","chars":900}`) {
+		t.Fatalf("heartbeat frame: %s", frames[1])
+	}
+	if !strings.Contains(frames[2], `"truncated":true`) || !strings.Contains(frames[3], `"finish_reason":"length"`) {
+		t.Fatalf("truncation frames: %s / %s", frames[2], frames[3])
+	}
+}

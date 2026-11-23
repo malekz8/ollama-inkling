@@ -250,3 +250,39 @@ func FuzzInkling2Parser(f *testing.F) {
 		}
 	})
 }
+
+func TestInkling2ReportsPendingAndTruncatedToolCall(t *testing.T) {
+	const header = inklingModel + "write" + inklingTool
+	const payload = `{"name":"write","args":{"path":"game.py","content":"print(1)\n"}}`
+	p := inkling2Parser{}
+	if _, _, calls, err := p.Add(inklingModel+inklingThought+"plan", false); err != nil || len(calls) != 0 {
+		t.Fatalf("thinking: calls %v, err %v", calls, err)
+	}
+	if phase, _, _ := p.Pending(); phase != "think" {
+		t.Fatalf("phase while thinking = %q, want think", phase)
+	}
+	p.Add(inklingEnd+header+payload[:30], false)
+	phase, tool, chars := p.Pending()
+	if phase != "tool" || tool != "write" || chars != 30 {
+		t.Fatalf("Pending() = %q %q %d, want tool write 30", phase, tool, chars)
+	}
+	if _, _, ok := p.Truncated(); ok {
+		t.Fatal("truncated before the stream ended")
+	}
+	if _, _, calls, err := p.Add("", true); err != nil || len(calls) != 0 {
+		t.Fatalf("done: calls %v, err %v", calls, err)
+	}
+	if tool, chars, ok := p.Truncated(); !ok || tool != "write" || chars != 30 {
+		t.Fatalf("Truncated() = %q %d %v, want write 30 true", tool, chars, ok)
+	}
+
+	// A complete call is not a truncation, and neither is a stream that ends
+	// right after the header.
+	for _, body := range []string{payload + inklingEnd, ""} {
+		p := inkling2Parser{}
+		p.Add(header+body, true)
+		if _, _, ok := p.Truncated(); ok {
+			t.Errorf("body %q reported as truncated", body)
+		}
+	}
+}

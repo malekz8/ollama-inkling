@@ -671,7 +671,27 @@ type ChatResponse struct {
 	// if requested via the Logprobs parameter.
 	Logprobs []Logprob `json:"logprobs,omitempty"`
 
+	// Progress is set on heartbeat responses sent while the model is busy but
+	// has nothing to show yet (prefill, a tool call still being written), and
+	// on the final response when the output limit cut a tool call off.
+	Progress *GenerationProgress `json:"progress,omitempty"`
+
 	Metrics
+}
+
+// GenerationProgress describes a streaming chat response that is still working.
+type GenerationProgress struct {
+	// Phase is "prefill", "think", "text" or "tool".
+	Phase string `json:"phase"`
+	// Tool is the tool being called while Phase is "tool", when known.
+	Tool string `json:"tool,omitempty"`
+	// Chars is how much text the parser holds back (a tool call's JSON so far).
+	Chars int `json:"chars,omitempty"`
+	// Pieces counts the runner outputs so far (about one per generated token).
+	Pieces int `json:"pieces,omitempty"`
+	// Truncated reports that the output limit ended the response inside a
+	// tool call, which was dropped.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // DebugInfo contains debug information for template rendering
