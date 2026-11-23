@@ -504,12 +504,26 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		constrained                              bool
 	}
 	verified := make([]verification, len(rounds))
+	// A model with an approximate verify path (the Inkling SSD expert cache's
+	// draft-row policy) marks rows it computed too roughly to accept from; one
+	// sequence per verify forward only.
+	rowAware, _ := r.Model.(verifyRowReporter)
+	if len(rounds) != 1 {
+		rowAware = nil
+	}
+	var rough []bool
 	var auxHiddenSeq *mlx.Array
 	var retainedFeatures []*mlx.Array
 	mlx.ScopedEval(func() []*mlx.Array {
+		if rowAware != nil {
+			rowAware.BeginVerify()
+		}
 		hidden, aux := r.Model.Forward(&batch.Batch{
 			InputIDs: mlx.Concatenate(ids, 0), SeqOffsets: offsets, SeqQueryLens: lengths, Layout: layout,
 		}, layers)
+		if rowAware != nil {
+			rough = rowAware.RoughRows()
+		}
 		auxHiddenSeq = aux
 		logits := r.Model.Unembed(hidden)
 		arrays := []*mlx.Array{aux}
@@ -552,6 +566,16 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			continue
 		}
 		out.observed = draftCount
+		// Stop at the first rough row f (f >= 1): drafts 1..f-1 are kept and
+		// draft f, which row f-1 accepted, becomes the next token, so nothing
+		// computed by row f or later is kept. Positions from f on are not
+		// observed: a cap is not a rejection.
+		capped := false
+		if f := firstRoughRow(rough); f > 0 && out.accepted >= f {
+			capped = true
+			out.accepted, out.observed = f-1, f-1
+			round.s.stats.roughCaps++
+		}
 		commitIDs := make([]int32, 0, out.accepted+1)
 		keep := out.accepted
 		done := false
@@ -567,7 +591,9 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		var nextID int32
 		if !done {
-			if out.accepted < draftCount {
+			if capped {
+				nextID = v.draftIDs[out.accepted]
+			} else if out.accepted < draftCount {
 				nextID = v.residualTokens.Ints()[out.accepted]
 			} else {
 				nextID = v.bonusToken.Int()
@@ -635,4 +661,22 @@ func draftResults(ids []int32) []sampler.Result {
 		results[i] = sampler.Result{Token: mlx.FromValues([]int32{id}, 1)}
 	}
 	return results
+}
+
+// verifyRowReporter is a model whose verify forward may compute draft rows
+// approximately (see inkling2's draft-row policy). RoughRows is read after the
+// forward; row 0 is never rough.
+type verifyRowReporter interface {
+	BeginVerify()
+	RoughRows() []bool
+}
+
+// firstRoughRow is the first rough row index >= 1, or 0 when none.
+func firstRoughRow(rough []bool) int {
+	for i := 1; i < len(rough); i++ {
+		if rough[i] {
+			return i
+		}
+	}
+	return 0
 }

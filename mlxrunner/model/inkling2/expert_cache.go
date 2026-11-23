@@ -149,6 +149,7 @@ type expertCache struct {
 	log    *routeLog
 	trace  *routeTrace
 	events *expertEvents // live expert event feed (expert_events.go), nil when off
+	verify verifyState   // speculative verify bookkeeping (expert_draft_rows.go)
 	hook   func(routeEvent)
 
 	// checkInPlace (tests) counts slot writes that moved a bank's buffer.

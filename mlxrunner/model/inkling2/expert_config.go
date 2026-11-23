@@ -110,6 +110,9 @@ type expertCacheConfig struct {
 	Prefetch prefetchConfig
 	// Events keeps the live expert event feed (expert_events.go).
 	Events bool
+	// DraftRows is the SSD-aware speculative verify policy
+	// (expert_draft_rows.go); off by default.
+	DraftRows draftRowPolicy
 }
 
 type fastPolicy int
@@ -253,6 +256,9 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 	cfg.RouteLog = os.Getenv(envRouteLog)
 	cfg.RouteTrace = os.Getenv(envRouteTrace)
 	cfg.Events = expertEventsEnabled()
+	if cfg.DraftRows, err = draftRowPolicyFromEnv(); err != nil {
+		return cfg, false, err
+	}
 	if cfg.Prefetch.Predictor, err = parsePrefetchPredictor(os.Getenv(envPrefetch)); err != nil {
 		return cfg, false, err
 	}

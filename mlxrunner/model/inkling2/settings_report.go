@@ -96,6 +96,14 @@ func Settings(params map[string]any) []api.InklingSetting {
 	expert(ex, envThreshold, strconv.FormatFloat(cfg.Threshold.Tau, 'g', -1, 64), strconv.FormatFloat(def.Threshold.Tau, 'g', -1, 64),
 		"read a missing expert at or above this routing weight (lower: more exact, slower)").Unused = notThreshold
 	expert(ex, envThresholdRenorm, onOff(cfg.Threshold.Renorm), onOff(def.Threshold.Renorm), "1 rescales the kept weights of a token with dropped experts").Unused = notThreshold
+	draftTau, draftRough := "off", strconv.FormatFloat(defaultDraftRough, 'g', -1, 64)
+	if cfg.DraftRows.On {
+		draftTau = strconv.FormatFloat(cfg.DraftRows.Tau, 'g', -1, 64)
+		draftRough = strconv.FormatFloat(cfg.DraftRows.RoughMass, 'g', -1, 64)
+	}
+	expert(ex, envDraftTau, draftTau, strconv.FormatFloat(defaultDraftTau, 'g', -1, 64), "speculation: a draft row reads an expert no earlier row reads only at or above this weight (off: like row 0)").Unused = notThreshold
+	expert(ex, envDraftRough, draftRough, strconv.FormatFloat(defaultDraftRough, 'g', -1, 64),
+		"speculation: stop accepting at a draft row that drops more than this extra mass per visit").Unused = firstNonEmpty(notThreshold, unless("draft rows are off", !cfg.DraftRows.On))
 
 	notFast := unless("expert mode is "+cfg.Mode.String(), cfg.Mode != expertModeFast)
 	expert(ex, envFastPolicy, cfg.FastPolicy.String(), def.FastPolicy.String(), "fast mode, missing expert: substitute, drop or drop-renorm").Unused = notFast

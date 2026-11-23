@@ -393,6 +393,20 @@ func printSummary(results []inkling2.PolicyResult) {
 			r.Top1Agree, r.NLLDelta, r.Fetched, r.Dropped, r.MsPerToken, r.ReadWaitMs, r.PrefetchReads, r.StagedHits+r.InflightHits+r.Takeovers, r.WastedReads, r.RecallPrefetch)
 	}
 	fmt.Println("wait/t: ms waited for expert bytes; pfrd/t: prefetch reads; hit/t: misses served by prefetch; waste/t: prefetch reads unused; recall: share of read misses predicted (-1: none)")
+	verify := false
+	for _, r := range results {
+		verify = verify || r.VerifyForwards > 0
+	}
+	if verify {
+		fmt.Printf("\n%-44s %9s %9s %9s %10s %9s %11s\n", "verify-block policy", "kld_all", "kld_kept", "rough", "ms/verify", "kept/fwd", "ms/kepttok")
+		for _, r := range results {
+			if r.VerifyForwards == 0 {
+				continue
+			}
+			fmt.Printf("%-44s %9.4g %9.4g %8.1f%% %10.1f %9.2f %11.1f\n", r.Policy, r.KLDMean, r.KLDKeptMean, 100*r.RoughRowFrac, r.MsPerVerify, r.KeptPerVerify, r.MsPerKeptToken)
+		}
+		fmt.Println("all drafts accepted (teacher-forced): kld_all = every row; kld_kept = rows before the first rough row; ms/kepttok = the ideal per-token time at full acceptance")
+	}
 	r := results[0]
 	fmt.Printf("%d positions, reference top-%d (mean tail mass %.2g), budget %.0f MB (%d slots)\n", r.Positions, r.RefTopK, r.RefTailMass, r.BudgetMB, r.Slots)
 

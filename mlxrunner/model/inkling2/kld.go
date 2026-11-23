@@ -34,10 +34,53 @@ type ExpertPolicy struct {
 	mode      expertMode
 	fast      fastPolicy
 	threshold thresholdPolicy
+	// block > 0 runs the decode steps as speculative verify forwards of
+	// block+1 tokens (every draft accepted, teacher-forced) with the draft-row
+	// policy draft (expert_draft_rows.go).
+	block int
+	draft draftRowPolicy
 }
 
+// ParseExpertPolicy reads exact, fast[:...] or <rule>:<tau>[:renorm], each
+// optionally followed by +blockK (verify forwards of K+1 tokens), +draftT
+// (draft-row tau) and +roughM (rough-row mass), e.g. weight:0.08+block7+draft0.3.
 func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
-	parts := strings.Split(strings.ToLower(strings.TrimSpace(spec)), ":")
+	opts := strings.Split(strings.ToLower(strings.TrimSpace(spec)), "+")
+	p, err := parseBasePolicy(spec, opts[0])
+	if err != nil {
+		return p, err
+	}
+	draftTau, rough := "", ""
+	for _, o := range opts[1:] {
+		switch {
+		case strings.HasPrefix(o, "block"):
+			if p.block, err = strconv.Atoi(o[len("block"):]); err != nil || p.block < 1 {
+				return p, fmt.Errorf("policy %q: want +blockK with K >= 1", spec)
+			}
+		case strings.HasPrefix(o, "draft"):
+			draftTau = o[len("draft"):]
+		case strings.HasPrefix(o, "rough"):
+			rough = o[len("rough"):]
+		default:
+			return p, fmt.Errorf("policy %q: unknown option %q (want +blockK, +draftT, +roughM)", spec, o)
+		}
+	}
+	if (draftTau != "" || rough != "") && (p.block == 0 || p.mode != expertModeThreshold) {
+		return p, fmt.Errorf("policy %q: +draft and +rough need a threshold policy with +blockK", spec)
+	}
+	if rough != "" && draftTau == "" {
+		return p, fmt.Errorf("policy %q: +rough needs +draft", spec)
+	}
+	if draftTau != "" {
+		if p.draft, err = parseDraftRowPolicy(draftTau, rough); err != nil {
+			return p, fmt.Errorf("policy %q: %w", spec, err)
+		}
+	}
+	return p, nil
+}
+
+func parseBasePolicy(spec, base string) (ExpertPolicy, error) {
+	parts := strings.Split(base, ":")
 	switch parts[0] {
 	case "weight", "mass", "rank":
 		parts = append([]string{"threshold"}, parts...)
@@ -79,13 +122,22 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 }
 
 func (p ExpertPolicy) String() string {
+	var s string
 	switch p.mode {
 	case expertModeExact:
-		return "exact"
+		s = "exact"
 	case expertModeThreshold:
-		return "threshold:" + p.threshold.String()
+		s = "threshold:" + p.threshold.String()
+	default:
+		s = "fast:" + p.fast.String()
 	}
-	return "fast:" + p.fast.String()
+	if p.block > 0 {
+		s += "+block" + strconv.Itoa(p.block)
+	}
+	if p.draft.On {
+		s += "+draft" + strconv.FormatFloat(p.draft.Tau, 'g', -1, 64) + "+rough" + strconv.FormatFloat(p.draft.RoughMass, 'g', -1, 64)
+	}
+	return s
 }
 
 // SetExpertPolicy switches the SSD expert cache's policy and resets every
@@ -94,7 +146,11 @@ func (m *targetModel) SetExpertPolicy(p ExpertPolicy) error {
 	if m.experts == nil {
 		return errors.New("the Inkling2 SSD expert cache is off")
 	}
-	return m.experts.setPolicy(p.mode, p.fast, p.threshold)
+	if err := m.experts.setPolicy(p.mode, p.fast, p.threshold); err != nil {
+		return err
+	}
+	m.experts.cfg.DraftRows = p.draft
+	return nil
 }
 
 // TeacherForced runs a fixed token stream through the model one token per
@@ -108,6 +164,13 @@ type TeacherForced struct {
 	closed  bool
 	// lastKV is the largest window's global KV usage of the last sweep.
 	lastKV kvUsage
+	// Verify-block runs (ExpertPolicy.block): set by runPolicy, read by
+	// sweep. rowKept tells the score callback whether the scored row would
+	// survive the rough-row cap.
+	block                      int
+	rowKept                    bool
+	verifyForwards, keptTokens int
+	verifyRows, roughRows      int
 }
 
 // OpenTeacherForced reads a model's manifest and config the way the runner
@@ -294,8 +357,17 @@ type PolicyResult struct {
 	HitRate       float64 `json:"hit_rate"`
 	ReadMB        float64 `json:"read_mb_per_token"`
 	MsPerToken    float64 `json:"ms_per_token"`
-	WallSeconds   float64 `json:"wall_s"`
-	MLXPeakMB     float64 `json:"mlx_peak_mb"`
+	// Verify-block runs: forwards, ms per forward, tokens a forward keeps
+	// under the rough-row cap (all drafts accepted), ms per kept token, the
+	// fraction of draft rows that were rough, and the KLD of kept rows only.
+	VerifyForwards int     `json:"verify_forwards,omitempty"`
+	MsPerVerify    float64 `json:"ms_per_verify,omitempty"`
+	KeptPerVerify  float64 `json:"kept_per_verify,omitempty"`
+	MsPerKeptToken float64 `json:"ms_per_kept_token,omitempty"`
+	RoughRowFrac   float64 `json:"rough_row_frac,omitempty"`
+	KLDKeptMean    float64 `json:"kld_kept_mean,omitempty"`
+	WallSeconds    float64 `json:"wall_s"`
+	MLXPeakMB      float64 `json:"mlx_peak_mb"`
 
 	// Prefetch (expert_prefetch.go): the setting, then per scored token the
 	// time waited for missing experts, prefetch reads and MB, misses served
@@ -580,7 +652,43 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 			cursor = r[1]
 			t.m.experts.drain(true)
 			before := t.m.experts.Stats()
-			for i := r[0]; i < r[1] && err == nil; i++ {
+			for i := r[0]; i < r[1] && err == nil && t.block > 0; {
+				n := min(t.block+1, r[1]-i)
+				mlx.Scoped(func() {
+					start := time.Now()
+					if n > 1 {
+						t.m.BeginVerify()
+					}
+					hidden := forward(i, i+n)
+					rough := t.m.RoughRows()
+					logits := t.m.Unembed(hidden).AsType(mlx.DTypeFloat32).Reshape(n, -1)
+					if logits.Dim(1) > vocab {
+						logits = logits.Slice(mlx.Slice(), mlx.Slice(0, vocab))
+					}
+					lp := mlx.Sub(logits, logits.LogsumexpAxis(1, true))
+					mlx.Eval(lp)
+					elapsed += time.Since(start)
+					kept := n
+					if f := firstRough(rough); f > 0 {
+						kept = f
+					}
+					t.verifyForwards++
+					t.keptTokens += kept
+					t.verifyRows += n - 1
+					for _, r := range rough {
+						if r {
+							t.roughRows++
+						}
+					}
+					for j := 0; j < n && err == nil; j++ {
+						t.rowKept = j < kept
+						err = score(w, i+j, lp.Slice(mlx.Slice(j, j+1), mlx.Slice()).Reshape(-1))
+					}
+				})
+				i += n
+			}
+			for i := r[0]; i < r[1] && err == nil && t.block == 0; i++ {
+				t.rowKept = true
 				mlx.Scoped(func() {
 					start := time.Now()
 					hidden := forward(i, i+1)
@@ -826,11 +934,26 @@ func refKLD(rec *refRecord, lq []float32) float64 {
 	return max(kld, 0)
 }
 
+// firstRough is the first rough row index >= 1 (0: none), as speculation's
+// acceptance cap uses it.
+func firstRough(rough []bool) int {
+	for i := 1; i < len(rough); i++ {
+		if rough[i] {
+			return i
+		}
+	}
+	return 0
+}
+
 // runPolicy replays the reference positions under a policy.
 func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertPolicy) (PolicyResult, error) {
 	if err := t.m.SetExpertPolicy(p); err != nil {
 		return PolicyResult{}, err
 	}
+	t.block, t.verifyForwards, t.keptTokens, t.verifyRows, t.roughRows = p.block, 0, 0, 0, 0
+	defer func() { t.block = 0 }()
+	var keptKLD float64
+	keptN := 0
 	f, err := os.Open(o.RefPath)
 	if err != nil {
 		return PolicyResult{}, err
@@ -864,6 +987,10 @@ func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertP
 		mlx.Eval(outputs...)
 		kld := refKLD(&rec, q.Floats())
 		klds = append(klds, kld)
+		if t.rowKept {
+			keptKLD += kld
+			keptN++
+		}
 		same := arg.Int() == rec.ids[0]
 		if same {
 			agree++
@@ -883,6 +1010,18 @@ func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertP
 		return PolicyResult{}, err
 	}
 	r := t.newResult(p.String(), h, elapsed, stats, time.Since(wall))
+	if t.verifyForwards > 0 {
+		r.VerifyForwards = t.verifyForwards
+		r.MsPerVerify = float64(elapsed.Microseconds()) / 1000 / float64(t.verifyForwards)
+		r.KeptPerVerify = float64(t.keptTokens) / float64(t.verifyForwards)
+		r.MsPerKeptToken = float64(elapsed.Microseconds()) / 1000 / float64(max(t.keptTokens, 1))
+		if t.verifyRows > 0 {
+			r.RoughRowFrac = float64(t.roughRows) / float64(t.verifyRows)
+		}
+		if keptN > 0 {
+			r.KLDKeptMean = keptKLD / float64(keptN)
+		}
+	}
 	n := float64(len(klds))
 	r.RefTailMass = tail / n
 	r.Top1Agree = float64(agree) / n

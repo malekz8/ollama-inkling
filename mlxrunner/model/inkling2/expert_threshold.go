@@ -169,6 +169,16 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 	fetch := make([]bool, k)
 	misses, dropped := 0, 0
 	var droppedMass float64
+	// Speculative verify forward with the draft-row policy (expert_draft_rows.go):
+	// rows after the first reuse what earlier rows read.
+	verify := c.verify.on && len(c.verify.extra) == rows
+	var loaded map[int32]bool
+	var base []bool
+	if verify {
+		c.verify.visits++
+		loaded = map[int32]bool{}
+		base = make([]bool, k)
+	}
 	for row := range rows {
 		var sum float64
 		for j := range k {
@@ -183,6 +193,16 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 		for j := range k {
 			p := row*k + j
 			keep[p] = resident[p] || fetch[j]
+		}
+		if verify && row > 0 {
+			copy(base, keep[row*k:(row+1)*k])
+			c.verify.extra[row] += draftKeep(c.cfg.DraftRows, ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, keep[row*k:(row+1)*k])
+		}
+		for j := range k {
+			p := row*k + j
+			if verify && keep[p] && !resident[p] {
+				loaded[ids[p]] = true
+			}
 			if !resident[p] {
 				misses++
 			}
