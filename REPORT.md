@@ -22,6 +22,7 @@ affine 4-bit in 20-23; imported as `inkling2-mini:oq4e`, `:oq4e-exact`, `:oq4e-m
 | 9 | Position-aware prefill chunks in the runner (Inkling caps them without fused attention kernels) | done | 8.8K-token prompt via `ollama serve`: 94 tok/s prefill, normal pressure |
 | 10 | Tiered KV, phase 1: global-layer KV by age, bf16 -> q8 -> q4 -> floor | done, off by default | 8K: floor 4 +0.04-0.15% perplexity, KV 268 -> 89 MB |
 | 11 | Tiered KV, phase 2: system and user tokens pinned at bf16 | done, off by default | real 7.2K agent chat, floor 4: KLD 0.00214 unpinned vs 0.00191 pinned, KV 243 -> 89 MB |
+| 21 | Tiered KV snapshots: whole-state snapshots (shared runs, lazy bf16 tail, pin checkpoint) so the prefix cache pages tiered conversations back in | done, not installed yet | bit-identical resume (tests); oQ4e 8K gate with service tiers: mean KLD 0.0017, ppl -0.55%, global KV 268 -> 115 MB; interrupted agent turn resumes at 146/150 tokens instead of 0 (test). `runs/NOTES-tiered-kv-snapshots.md` |
 | 12 | Tolerant watchdogs (stop only after 5 s of critical pressure), guarded test launcher | done | |
 | 13 | Thinking-only penalties: 46 overthinking-marker tokens at -2, only inside `<\|content_thinking\|>` (generic sampler gate, speculation-aware) | done, on by default | markers/100 thinking words 2.31 -> 1.43 and 3.95 -> 2.37; code prompt finished in 425 tokens instead of hitting 1000; answers outside thinking byte-identical |
 | 14 | MTP drafting: bundled DSpark drafter imported (`inkling2-mini:oq25e-mtp`) | done, optional tag | acceptance ~0.5; only +3% decode at 1.2 GB (each verify row pulls more experts off the SSD) |
@@ -109,8 +110,9 @@ cloud search and needs credits). Clients older than the service just do not offe
    are not measured; `runs/NOTES-oq4e.md` has the commands' shape.
 2. **Bigger expert budget**: measure 3-5 GB budgets with apps closed. It is the largest remaining speed lever,
    and it is also what MTP needs to pay off.
-3. **Tiered KV on by default?** The 8K perplexity gate and the pinning check pass; the 32K needle test was skipped
-   (needs ~9 GB free: `python3 -I runs/needle.py --floors 4,3 --budget-mb 1500`). Until then: `KV=tiered install/install.sh`.
+3. **Tiered KV with snapshots in the service**: the oQ4e 8K gate passes (`runs/NOTES-tiered-kv-snapshots.md`). Left: the
+   pinned chat gate on oQ4e, the 16K needle test, the 8-turn server speed table (`runs/tiered_turns_bench.py`), then
+   `KV=tiered install/install.sh` (restarts :11435; ask first). Commands are in the note. 32K needle needs ~9 GB free.
 4. **Expert-aware MTP**: verify cost grows with the experts the draft rows add; limiting the draft to rows whose
    experts are mostly resident, or prefetching for the draft rows, could make speculation pay at small budgets.
 5. **Long-prefill speed**: prefill re-reads non-resident experts every chunk; a layer-major prefill or keeping
@@ -124,7 +126,7 @@ cloud search and needs credits). Clients older than the service just do not offe
 - On base M-series chips the fused relative-attention kernels are unavailable; long prompts use smaller prefill
   chunks and are slower.
 - The RAM gate keeps a 2.5 GB margin; with usual apps open it allows only ~1.2-1.5 GB of experts.
-- Tiered KV caches issue no snapshots, so cross-slot prefix reuse recomputes.
+- Tiered KV snapshots (2026-11-24) are in the source but not in the installed service yet (it runs tiered KV on the older binary, so a conversation that another one interrupted re-prefills from 0). Snapshots keep a conversation's older quantized runs alive (up to its quantized KV size each) until eviction.
 - The Inkling tags are in the real Ollama store; stock Ollama 0.40.15 lists them but cannot run them (use port 11435).
 - Inkling writes a hidden thinking segment even with think=false, so think-off answers are slow to start.
 - The installed service has no RAM gate; the studio launcher does (`--preflight-json`).

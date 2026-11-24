@@ -96,10 +96,19 @@ func (c TierConfig) TokenBytes(bits, heads, headDim int) int64 {
 // tieredRun is a range [start, end) of keys and values: quantized (packed
 // weights, scales and biases of shape [1, heads, end-start, ...]) or, for
 // bits 16, pinned tokens kept bf16 (k[0], v[0] only).
+//
+// Runs are immutable once built and shared by the cache and its snapshots:
+// refs counts the holders, and the arrays are freed when the last one
+// releases the run.
 type tieredRun struct {
 	start, end, bits int
 	k, v             [3]*mlx.Array
 	scope            *mlx.Scope
+	refs             int
+}
+
+func newTieredRun(start, end, bits int) *tieredRun {
+	return &tieredRun{start: start, end: end, bits: bits, scope: mlx.NewScope(), refs: 1}
 }
 
 func (r *tieredRun) arrays() []*mlx.Array {
@@ -120,7 +129,26 @@ func (r *tieredRun) bytes() int64 {
 	return n
 }
 
-func (r *tieredRun) close() { r.scope.Close() }
+func (r *tieredRun) retain() { r.refs++ }
+
+func (r *tieredRun) release() {
+	if r.refs--; r.refs == 0 {
+		r.scope.Close()
+	}
+}
+
+func retainRuns(runs []*tieredRun) []*tieredRun {
+	for _, r := range runs {
+		r.retain()
+	}
+	return slices.Clone(runs)
+}
+
+func releaseRuns(runs []*tieredRun) {
+	for _, r := range runs {
+		r.release()
+	}
+}
 
 // slice returns the run's arrays for positions [lo, hi) (views).
 func (r *tieredRun) slice(lo, hi int) (k, v [3]*mlx.Array) {
@@ -164,10 +192,12 @@ func sliceTokens(a *mlx.Array, lo, hi int) *mlx.Array {
 // while its unpinned neighbours in the same block are demoted as usual.
 //
 // A rewind below the bf16 tail truncates the quantized runs but does not
-// return tokens to a higher precision: tiers only move down. Snapshots are
-// not supported (Snapshot and TakeSnapshots return nil), so the prefix cache
-// can rewind this cache live but cannot page a branch back in; it recomputes
-// such branches instead.
+// return tokens to a higher precision: tiers only move down.
+//
+// Snapshots hold the whole cache state at their offset, like a sliding
+// window's (see tieredSnapshot): the quantized runs, shared, the bf16 tail
+// and the pin state. Restoring one gives exactly the cache a run that
+// stopped at that offset had, so a resumed branch continues bit-identically.
 type TieredKVCache struct {
 	cfg TierConfig
 
@@ -184,6 +214,10 @@ type TieredKVCache struct {
 
 	snapshots pendingSnapshots
 	stats     TierStats
+
+	// lazySnaps still read their bf16 tail from this cache's buffer; it
+	// copies them out before overwriting, shifting or dropping those slots.
+	lazySnaps []*tieredSnapshot
 
 	// pins, when set, is the sequence's pinned positions, shared with its
 	// other tiered caches.
@@ -230,10 +264,10 @@ func (c *TieredKVCache) Update(_ *batch.Batch, keys, values *mlx.Array) *nn.KVHi
 	c.demote()
 	start := c.offset
 	c.appendTail(keys, values)
-	// No snapshots: scheduled captures stay nil. Reaching them still has to
-	// be recorded so TakeSnapshots reports one entry per offset.
+	// The runs are final for this forward, so the state at a scheduled
+	// offset inside it is the runs plus the tail up to that offset.
 	for _, o := range c.snapshots.scheduledIn(start, c.offset) {
-		c.snapshots.captureReached(o, func(int) Snapshot { return nil })
+		c.snapshots.captureReached(o, func(o int) Snapshot { return c.lazySnapshot(o) })
 	}
 	return c.history()
 }
@@ -252,6 +286,9 @@ func (c *TieredKVCache) appendTail(keys, values *mlx.Array) {
 	if c.keys == nil {
 		c.tailBase, c.tailStart = c.offset, c.offset
 	}
+	// The write fills [offset, offset+L); only a write after a rewind finds
+	// lazy snapshots there.
+	c.copyOutLazy(func(s *tieredSnapshot) bool { return s.offset > c.offset })
 	prev := c.offset - c.tailBase
 	if c.keys == nil || prev+L > c.keys.Dim(2) {
 		steps := (c.step + L - 1) / c.step
@@ -442,7 +479,7 @@ func (c *TieredKVCache) demote() {
 			i = j
 			continue
 		}
-		r := &tieredRun{start: pieces[i].start, end: pieces[j-1].end, bits: pieces[i].bits, scope: mlx.NewScope()}
+		r := newTieredRun(pieces[i].start, pieces[j-1].end, pieces[i].bits)
 		for a := range 3 {
 			var ks, vs []*mlx.Array
 			for _, p := range pieces[i:j] {
@@ -468,7 +505,7 @@ func (c *TieredKVCache) demote() {
 	}
 	for _, r := range c.runs {
 		if !slices.Contains(reused, r) {
-			r.close()
+			r.release()
 		}
 	}
 	c.runs = runs
@@ -491,6 +528,7 @@ func (c *TieredKVCache) compactTail() {
 	if c.keys == nil || shift <= 0 {
 		return
 	}
+	c.copyOutLazy(func(s *tieredSnapshot) bool { return s.tailStart < c.tailStart })
 	if c.tailStart >= c.offset {
 		c.scope.Close()
 		c.keys, c.values = nil, nil
@@ -544,14 +582,156 @@ type TierUsage struct {
 func (c *TieredKVCache) PrepareSnapshots(offsets []int) { c.snapshots.prepare(c.offset, offsets) }
 func (c *TieredKVCache) TakeSnapshots() []Snapshot      { return c.snapshots.take() }
 
-// Snapshot is not supported; see TieredKVCache.
-func (c *TieredKVCache) Snapshot(int) Snapshot { return nil }
+// Snapshot captures the whole state at the current offset; fromOffset only
+// rules out an empty edge (see tieredSnapshot).
+func (c *TieredKVCache) Snapshot(fromOffset int) Snapshot {
+	if c.offset <= fromOffset {
+		return nil
+	}
+	return c.lazySnapshot(c.offset)
+}
 
-// Restore rewinds the live cache (snapshot nil). Tokens already demoted
-// stay at their precision. Snapshots are never issued, so any other
-// snapshot is refused.
+// tieredSnapshot is the whole state of a TieredKVCache at offset: its
+// quantized runs (shared with the cache, which never changes a run in
+// place), the bf16 tail [tailStart, offset) and the pin state. Tiers depend
+// on the whole history, so the state is not sliceable by position: like a
+// sliding window's, a child snapshot supersedes its parent (Merge) and Split
+// leaves the parent without one.
+//
+// The tail starts lazy: it is read from the issuing cache's buffer, which
+// copies it out (copyOut) before it overwrites, shifts or drops those slots.
+// Capturing therefore copies nothing, which keeps the per-token captures of
+// speculative decoding cheap.
+type tieredSnapshot struct {
+	offset, tailStart int
+	runs              []*tieredRun
+
+	tailK, tailV *mlx.Array // owned copy of the tail once copied out
+	scope        *mlx.Scope
+	cache        *TieredKVCache // issuer while the tail is lazy
+
+	pins *pinCheckpoint
+
+	heads, headDim int
+	dtype          mlx.DType
+
+	onMaterialize func(delta int)
+}
+
+// lazySnapshot captures the state at o, at or after the start of the latest
+// update (runs final, tail live up to o).
+func (c *TieredKVCache) lazySnapshot(o int) Snapshot {
+	if o <= 0 || o < c.tailStart || o > c.offset {
+		return nil
+	}
+	s := &tieredSnapshot{
+		offset: o, tailStart: c.tailStart, runs: retainRuns(c.runs), scope: mlx.NewScope(),
+		heads: c.heads, headDim: c.headDim, dtype: c.dtype,
+	}
+	if c.pins != nil {
+		s.pins = c.pins.checkpoint(o)
+	}
+	if o > c.tailStart {
+		s.cache = c
+		c.lazySnaps = append(c.lazySnaps, s)
+	}
+	return s
+}
+
+// liveTail returns the snapshot's tail as views of its issuer's buffer.
+func (s *tieredSnapshot) liveTail() (k, v *mlx.Array) {
+	c := s.cache
+	return sliceTokens(c.keys, s.tailStart-c.tailBase, s.offset-c.tailBase),
+		sliceTokens(c.values, s.tailStart-c.tailBase, s.offset-c.tailBase)
+}
+
+func (s *tieredSnapshot) copyOut() {
+	c := s.cache
+	if c == nil {
+		return
+	}
+	copies := mlx.ScopedAsyncEval(func() []*mlx.Array {
+		k, v := s.liveTail()
+		return []*mlx.Array{copyTokens(k), copyTokens(v)}
+	})
+	s.scope.Attach(copies...)
+	s.tailK, s.tailV = copies[0], copies[1]
+	c.dropLazy(s)
+	s.cache = nil
+	if s.onMaterialize != nil {
+		s.onMaterialize(s.tailK.NumBytes() + s.tailV.NumBytes())
+		s.onMaterialize = nil
+	}
+}
+
+// Size charges the runs in full although the live cache may still share
+// them (conservative), plus the owned tail.
+func (s *tieredSnapshot) Size() int {
+	n := 0
+	for _, r := range s.runs {
+		n += int(r.bytes())
+	}
+	if s.tailK != nil {
+		n += s.tailK.NumBytes() + s.tailV.NumBytes()
+	}
+	return n
+}
+
+func (s *tieredSnapshot) pendingBytes() int {
+	if s.cache == nil {
+		return 0
+	}
+	return int(s.cache.cfg.TokenBytes(16, s.heads, s.headDim)) * (s.offset - s.tailStart)
+}
+
+func (s *tieredSnapshot) SetMaterializeHook(fn func(delta int)) { s.onMaterialize = fn }
+
+func (s *tieredSnapshot) Close() {
+	releaseRuns(s.runs)
+	s.runs = nil
+	s.scope.Close()
+	s.tailK, s.tailV = nil, nil
+	if s.cache != nil {
+		s.cache.dropLazy(s)
+		s.cache = nil
+	}
+	if s.pins != nil {
+		s.pins.release()
+		s.pins = nil
+	}
+}
+
+func (c *TieredKVCache) dropLazy(s *tieredSnapshot) {
+	if i := slices.Index(c.lazySnaps, s); i >= 0 {
+		c.lazySnaps = slices.Delete(c.lazySnaps, i, i+1)
+	}
+}
+
+// copyOutLazy copies out the lazy snapshots that match (all for nil).
+func (c *TieredKVCache) copyOutLazy(match func(*tieredSnapshot) bool) {
+	for _, s := range slices.Clone(c.lazySnaps) {
+		if match == nil || match(s) {
+			s.copyOut()
+		}
+	}
+}
+
+// Restore brings the cache to target: from its live state (snapshot nil;
+// tokens already demoted stay at their precision), or by replacing it with
+// a snapshot's state and rewinding that to target.
 func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
-	if snapshot != nil || target < 0 || target > c.offset {
+	if target < 0 {
+		return false
+	}
+	if snapshot != nil {
+		s, ok := snapshot.(*tieredSnapshot)
+		if !ok || target > s.offset || (s.pins == nil) != (c.pins == nil) || (c.heads != 0 && c.heads != s.heads) {
+			return false
+		}
+		c.restoreSnapshot(s)
+		snapshot = nil
+	}
+	if target > c.offset {
 		return false
 	}
 	if c.pins != nil {
@@ -562,16 +742,17 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 		return true
 	}
 	// Cut the quantized runs at target and drop the bf16 tail.
+	c.copyOutLazy(nil)
 	var runs []*tieredRun
 	for _, r := range c.runs {
 		switch {
 		case r.end <= target:
 			runs = append(runs, r)
 		case r.start >= target:
-			r.close()
+			r.release()
 		default:
 			k, v := r.slice(r.start, target)
-			cut := &tieredRun{start: r.start, end: target, bits: r.bits, scope: mlx.NewScope()}
+			cut := newTieredRun(r.start, target, r.bits)
 			for a := range 3 {
 				if k[a] != nil {
 					cut.k[a], cut.v[a] = copyTokens(k[a]), copyTokens(v[a])
@@ -579,7 +760,7 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 			}
 			cut.scope.Attach(cut.arrays()...)
 			mlx.AsyncEval(cut.arrays()...)
-			r.close()
+			r.release()
 			runs = append(runs, cut)
 		}
 	}
@@ -590,27 +771,56 @@ func (c *TieredKVCache) Restore(snapshot Snapshot, target int) bool {
 	return true
 }
 
-// Merge and Split only see the nil snapshots this cache issues.
-func (c *TieredKVCache) Merge(parent, child Snapshot) Snapshot {
-	for _, s := range []Snapshot{parent, child} {
-		if s != nil {
-			s.Close()
-		}
+// restoreSnapshot replaces the cache's state with s's.
+func (c *TieredKVCache) restoreSnapshot(s *tieredSnapshot) {
+	if c.heads == 0 {
+		c.heads, c.headDim, c.dtype = s.heads, s.headDim, s.dtype
 	}
-	return nil
+	runs := retainRuns(s.runs)
+	releaseRuns(c.runs)
+	c.runs = runs
+	if c.pins != nil {
+		c.pins.restore(s.pins)
+	}
+	if s.cache == c {
+		// The tail is still in the live buffer at [tailStart, offset), as
+		// a lazy snapshot's slots are never overwritten or shifted.
+		c.tailStart, c.offset = s.tailStart, s.offset
+		return
+	}
+	c.copyOutLazy(nil)
+	c.scope.Close()
+	c.keys, c.values = nil, nil
+	c.offset, c.tailBase, c.tailStart = s.tailStart, s.tailStart, s.tailStart
+	if s.offset == s.tailStart {
+		return
+	}
+	mlx.Scoped(func() {
+		k, v := s.tailK, s.tailV
+		if s.cache != nil {
+			k, v = s.liveTail() // a peer's lazy snapshot
+		}
+		c.appendTail(k, v)
+	})
 }
 
-func (c *TieredKVCache) Split(snapshot Snapshot, _ int) (Snapshot, Snapshot) {
-	if snapshot != nil {
-		snapshot.Close()
+// Merge keeps the child: it holds the whole state at the later offset.
+func (c *TieredKVCache) Merge(parent, child Snapshot) Snapshot {
+	if parent != nil {
+		parent.Close()
 	}
-	return nil, nil
+	return child
+}
+
+// Split cannot recover the state at an earlier offset: the child keeps the
+// snapshot and the parent gets none.
+func (c *TieredKVCache) Split(snapshot Snapshot, _ int) (Snapshot, Snapshot) {
+	return nil, snapshot
 }
 
 func (c *TieredKVCache) Free() {
-	for _, r := range c.runs {
-		r.close()
-	}
+	c.copyOutLazy(nil)
+	releaseRuns(c.runs)
 	c.runs = nil
 	c.scope.Close()
 	c.keys, c.values = nil, nil

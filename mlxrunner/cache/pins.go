@@ -2,6 +2,7 @@ package cache
 
 import (
 	"log/slog"
+	"slices"
 	"sort"
 
 	"github.com/ollama/ollama/mlx"
@@ -35,6 +36,12 @@ type Pins struct {
 	cutoff      int // positions below are not pinned (budget)
 	cutoffDirty bool
 	logged      bool
+
+	// last is the newest checkpoint, shared by the sequence's caches that
+	// capture at the same offset while nothing changed (gen).
+	last    *pinCheckpoint
+	lastGen int
+	gen     int
 }
 
 type pinSpan struct{ start, end int }
@@ -81,6 +88,7 @@ func (p *Pins) Observe(offset int, ids *mlx.Array, n int) {
 	flat := ids.Reshape(-1)
 	p.scope.Attach(flat)
 	p.pending = append(p.pending, pendingIDs{start: offset, n: n, ids: flat})
+	p.gen++
 }
 
 // ResolveSettled reads back every observed forward but the newest.
@@ -105,6 +113,7 @@ func (p *Pins) resolve(upTo int) {
 }
 
 func (p *Pins) classify(id int32) {
+	p.gen++
 	var prev uint8
 	if n := len(p.states); n > 0 {
 		prev = p.states[n-1]
@@ -125,6 +134,9 @@ func (p *Pins) classify(id int32) {
 }
 
 // Truncate forgets positions at or after o.
+//
+// Checkpoints share the states and spans arrays, so Truncate never writes
+// into them: it clips states (the next append reallocates) and copies spans.
 func (p *Pins) Truncate(o int) {
 	if o < 0 {
 		o = 0
@@ -132,6 +144,7 @@ func (p *Pins) Truncate(o int) {
 	if o >= p.end() {
 		return
 	}
+	p.gen++
 	if o >= len(p.states) {
 		keep := p.pending[:0]
 		for _, e := range p.pending {
@@ -149,18 +162,85 @@ func (p *Pins) Truncate(o int) {
 		p.scope.Discard(e.ids)
 	}
 	p.pending = nil
-	p.states = p.states[:o]
-	i := sort.Search(len(p.spans), func(i int) bool { return p.spans[i].end > o })
-	if i < len(p.spans) && p.spans[i].start < o {
-		p.total -= p.spans[i].end - o
-		p.spans[i].end = o
-		i++
-	}
-	for _, s := range p.spans[i:] {
-		p.total -= s.end - s.start
-	}
-	p.spans = p.spans[:i]
+	p.states = slices.Clip(p.states[:o])
+	p.spans, p.total = clipSpans(p.spans, o)
 	p.cutoffDirty = true
+}
+
+// clipSpans returns a new array of the spans below o, cut at o, and their
+// token count.
+func clipSpans(spans []pinSpan, o int) ([]pinSpan, int) {
+	var out []pinSpan
+	total := 0
+	for _, s := range spans {
+		if s.start >= o {
+			break
+		}
+		s.end = min(s.end, o)
+		out = append(out, s)
+		total += s.end - s.start
+	}
+	return out, total
+}
+
+// pinCheckpoint is a Pins state at end, held by tiered-cache snapshots. It
+// shares the classified states and spans with the Pins it came from (which
+// only appends beyond them or copies; see Truncate) and holds its own
+// handles on the ids not read back yet, so capturing never synchronizes.
+type pinCheckpoint struct {
+	end     int
+	states  []uint8   // classified states, len <= end, capacity clipped
+	spans   []pinSpan // may extend past len(states); restore clips them
+	pending []pendingIDs
+	scope   *mlx.Scope
+	refs    int
+}
+
+// checkpoint returns the state at o (at most the observed end). The
+// sequence's caches share one checkpoint per offset.
+func (p *Pins) checkpoint(o int) *pinCheckpoint {
+	o = min(o, p.end())
+	if l := p.last; l != nil && l.refs > 0 && l.end == o && p.lastGen == p.gen {
+		l.refs++
+		return l
+	}
+	n := min(len(p.states), o)
+	ck := &pinCheckpoint{end: o, states: p.states[:n:n], spans: p.spans[:len(p.spans):len(p.spans)], scope: mlx.NewScope(), refs: 1}
+	for _, e := range p.pending {
+		if e.start >= o {
+			break
+		}
+		ids := e.ids.Clone()
+		ck.scope.Attach(ids)
+		ck.pending = append(ck.pending, pendingIDs{start: e.start, n: min(e.n, o-e.start), ids: ids})
+	}
+	p.last, p.lastGen = ck, p.gen
+	return ck
+}
+
+func (ck *pinCheckpoint) release() {
+	if ck.refs--; ck.refs == 0 {
+		ck.scope.Close()
+		ck.pending = nil
+	}
+}
+
+// restore replaces the state with ck's (another sequence's checkpoint
+// included).
+func (p *Pins) restore(ck *pinCheckpoint) {
+	for _, e := range p.pending {
+		p.scope.Discard(e.ids)
+	}
+	p.pending = nil
+	p.states = ck.states
+	p.spans, p.total = clipSpans(ck.spans, len(ck.states))
+	for _, e := range ck.pending {
+		ids := e.ids.Clone()
+		p.scope.Attach(ids)
+		p.pending = append(p.pending, pendingIDs{start: e.start, n: e.n, ids: ids})
+	}
+	p.cutoffDirty = true
+	p.gen++
 }
 
 // State returns the classifier state after position pos-1 (0 for pos 0),

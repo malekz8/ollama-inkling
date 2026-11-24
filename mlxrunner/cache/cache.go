@@ -209,10 +209,8 @@ func CopyBytes(c Cache) int {
 // allocating native storage. Unknown cache implementations remain conservative.
 func CanMergeWithoutCopy(c Cache, parent, child Snapshot) bool {
 	switch c.(type) {
-	case *RecurrentCache, *RotatingKVCache:
+	case *RecurrentCache, *RotatingKVCache, *TieredKVCache:
 		return child != nil // Keep the last valid state if the child has no capture.
-	case *TieredKVCache:
-		return true // It issues no snapshots; merging nil ranges allocates nothing.
 	case *KVCache:
 		if parent == nil || child == nil {
 			return false // Do not merge across a missing part of sliceable history.

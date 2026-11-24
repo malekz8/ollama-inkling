@@ -220,7 +220,7 @@ func TestTieredDeepRewind(t *testing.T) {
 }
 
 // A big prefill chunk is tiered by age at the next update and quantized
-// once from bf16; snapshots are nil, one per scheduled offset.
+// once from bf16; every scheduled offset gets a snapshot.
 func TestTieredChunkAndSnapshots(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
@@ -229,11 +229,12 @@ func TestTieredChunkAndSnapshots(t *testing.T) {
 			c := NewTieredKVCache(cfg)
 			c.PrepareSnapshots([]int{100, 200})
 			feed(c, tok, 0, 256, 256)
-			if s := c.TakeSnapshots(); len(s) != 2 || s[0] != nil || s[1] != nil {
-				t.Fatalf("snapshots %v", s)
+			snaps := c.TakeSnapshots()
+			if len(snaps) != 2 || snaps[0] == nil || snaps[1] == nil {
+				t.Fatalf("snapshots %v", snaps)
 			}
-			if c.Snapshot(0) != nil {
-				t.Fatal("snapshot issued")
+			for _, s := range snaps {
+				s.Close()
 			}
 			feed(c, tok, 256, 257, 1)
 			s := c.Stats()
@@ -251,8 +252,8 @@ func TestTieredChunkAndSnapshots(t *testing.T) {
 			if tiered >= full {
 				t.Fatalf("tiered estimate %d >= bf16 %d", tiered, full)
 			}
-			if !CanMergeWithoutCopy(c, nil, nil) {
-				t.Fatal("nil snapshots should merge")
+			if CanMergeWithoutCopy(c, nil, nil) {
+				t.Fatal("a merge without the child's state should not be free")
 			}
 		})
 	})
