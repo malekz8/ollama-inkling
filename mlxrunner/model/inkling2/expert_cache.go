@@ -45,6 +45,16 @@ type ExpertCacheStats struct {
 	// ReadWait is the time visits waited for missing experts' bytes (reads
 	// or prefetches in flight) before their slot writes.
 	ReadWait time.Duration
+	// Decode profile: RoutingSyncs counts the visits' routing reads (GPU to
+	// CPU), SyncWait the time they waited for the GPU, InstallTime the time
+	// load spent after the reads (the stream sync and the slot writes), and
+	// HostTime the CPU work between a routing read and the visit's combine,
+	// without reads and installs. VisitSync splits SyncWait by plan visit.
+	RoutingSyncs uint64
+	SyncWait     time.Duration
+	InstallTime  time.Duration
+	HostTime     time.Duration
+	VisitSync    []time.Duration
 	// Prefetch is the prefetch setting and PrefetchStats its counters.
 	Prefetch      string
 	PrefetchStats prefetchStats
@@ -157,6 +167,10 @@ type expertCache struct {
 	bankCopies   int
 
 	buffers map[int64]*sync.Pool
+
+	// loadSpent is the time the running visit spent in load (reads and
+	// installs), taken out of its host time.
+	loadSpent time.Duration
 }
 
 func newExpertCache(cfg expertCacheConfig, store *expertStore, c textConfig) *expertCache {
@@ -423,10 +437,45 @@ func (c *expertCache) aggregate(visits []visitDelta) {
 func (c *expertCache) Stats() ExpertCacheStats {
 	c.statsMu.Lock()
 	s := c.stats
+	s.VisitSync = slices.Clone(c.stats.VisitSync)
 	c.statsMu.Unlock()
 	s.BytesRead, s.Reads = c.store.bytesRead.Load(), c.store.reads.Load()
 	s.Prefetch, s.PrefetchStats = c.pf.cfg.String(), c.pf.pool.snapshot()
 	return s
+}
+
+// syncDone records a routing read that started at start and returns the
+// time it finished, where the visit's host work starts.
+func (c *expertCache) syncDone(start time.Time) time.Time {
+	now := time.Now()
+	d := now.Sub(start)
+	c.statsMu.Lock()
+	c.stats.RoutingSyncs++
+	c.stats.SyncWait += d
+	if c.visit >= 0 {
+		for len(c.stats.VisitSync) <= c.visit {
+			c.stats.VisitSync = append(c.stats.VisitSync, 0)
+		}
+		c.stats.VisitSync[c.visit] += d
+	}
+	c.statsMu.Unlock()
+	c.loadSpent = 0
+	return now
+}
+
+// hostDone records the visit's host work since start, without load's time.
+func (c *expertCache) hostDone(start time.Time) {
+	d := time.Since(start) - c.loadSpent
+	c.loadSpent = 0
+	c.statsMu.Lock()
+	c.stats.HostTime += max(d, 0)
+	c.statsMu.Unlock()
+}
+
+func (c *expertCache) addInstall(d time.Duration) {
+	c.statsMu.Lock()
+	c.stats.InstallTime += d
+	c.statsMu.Unlock()
 }
 
 func (c *expertCache) addReadWait(d time.Duration) {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ollama/ollama/mlx"
 )
@@ -159,7 +160,9 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 	idArray, weightArray := indices.AsType(mlx.DTypeInt32), weights.AsType(mlx.DTypeFloat32)
 	// The prefetch look-ahead scores ride on the routing sync.
 	scores := c.pf.routerScores(c.visit)
+	syncStart := time.Now()
 	evalWith([]*mlx.Array{idArray, weightArray}, scores)
+	defer c.hostDone(c.syncDone(syncStart))
 	ids, w := idArray.Ints(), weightArray.Floats()
 	rows, k := flat.Dim(0), e.topK
 

@@ -374,22 +374,30 @@ type PolicyResult struct {
 	// by them (finished, still running, taken over while queued), prefetch
 	// reads that left the pool unused, experts predicted per predicting
 	// visit, and the recall of the read misses per predictor (count, mass).
-	Prefetch           string  `json:"prefetch"`
-	ReadWaitMs         float64 `json:"read_wait_ms_per_token"`
-	PrefetchReads      float64 `json:"prefetch_reads_per_token"`
-	PrefetchMB         float64 `json:"prefetch_mb_per_token"`
-	StagedHits         float64 `json:"staged_hits_per_token"`
-	InflightHits       float64 `json:"inflight_hits_per_token"`
-	Takeovers          float64 `json:"takeovers_per_token"`
-	WastedReads        float64 `json:"wasted_reads_per_token"`
-	PoolFull           float64 `json:"pool_full_per_token"`
-	PredictedPerVisit  float64 `json:"predicted_per_visit"`
-	RecallRouter       float64 `json:"recall_router"`
-	RecallRouterMass   float64 `json:"recall_router_mass"`
-	RecallCooc         float64 `json:"recall_cooc"`
-	RecallCoocMass     float64 `json:"recall_cooc_mass"`
-	RecallPrefetch     float64 `json:"recall_prefetch"`
-	RecallPrefetchMass float64 `json:"recall_prefetch_mass"`
+	Prefetch   string  `json:"prefetch"`
+	ReadWaitMs float64 `json:"read_wait_ms_per_token"`
+	// Decode profile per scored token: routing reads, the time they waited
+	// for the GPU, the host work between them, and load's installs; and the
+	// routing wait per plan visit.
+	SyncsPerToken      float64   `json:"syncs_per_token"`
+	SyncWaitMs         float64   `json:"sync_wait_ms_per_token"`
+	HostMs             float64   `json:"host_ms_per_token"`
+	InstallMs          float64   `json:"install_ms_per_token"`
+	VisitSyncMs        []float64 `json:"visit_sync_ms_per_token,omitempty"`
+	PrefetchReads      float64   `json:"prefetch_reads_per_token"`
+	PrefetchMB         float64   `json:"prefetch_mb_per_token"`
+	StagedHits         float64   `json:"staged_hits_per_token"`
+	InflightHits       float64   `json:"inflight_hits_per_token"`
+	Takeovers          float64   `json:"takeovers_per_token"`
+	WastedReads        float64   `json:"wasted_reads_per_token"`
+	PoolFull           float64   `json:"pool_full_per_token"`
+	PredictedPerVisit  float64   `json:"predicted_per_visit"`
+	RecallRouter       float64   `json:"recall_router"`
+	RecallRouterMass   float64   `json:"recall_router_mass"`
+	RecallCooc         float64   `json:"recall_cooc"`
+	RecallCoocMass     float64   `json:"recall_cooc_mass"`
+	RecallPrefetch     float64   `json:"recall_prefetch"`
+	RecallPrefetchMass float64   `json:"recall_prefetch_mass"`
 
 	// PPLChange is exp(NLLDelta) - 1, the relative perplexity change.
 	PPLChange float64        `json:"ppl_change"`
@@ -727,6 +735,16 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 	return elapsed, total, nil
 }
 
+// combineVisitSync returns a + sign*b per visit in a new slice.
+func combineVisitSync(a, b []time.Duration, sign int) []time.Duration {
+	out := make([]time.Duration, max(len(a), len(b)))
+	copy(out, a)
+	for i, d := range b {
+		out[i] += time.Duration(sign) * d
+	}
+	return out
+}
+
 func subStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.Tokens -= b.Tokens
 	a.Forwards -= b.Forwards
@@ -743,6 +761,11 @@ func subStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.Dropped -= b.Dropped
 	a.DroppedMass -= b.DroppedMass
 	a.ReadWait -= b.ReadWait
+	a.RoutingSyncs -= b.RoutingSyncs
+	a.SyncWait -= b.SyncWait
+	a.HostTime -= b.HostTime
+	a.InstallTime -= b.InstallTime
+	a.VisitSync = combineVisitSync(a.VisitSync, b.VisitSync, -1)
 	a.PrefetchStats = a.PrefetchStats.add(b.PrefetchStats, -1)
 	return a
 }
@@ -764,6 +787,11 @@ func addStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.Dropped += b.Dropped
 	a.DroppedMass += b.DroppedMass
 	a.ReadWait += b.ReadWait
+	a.RoutingSyncs += b.RoutingSyncs
+	a.SyncWait += b.SyncWait
+	a.HostTime += b.HostTime
+	a.InstallTime += b.InstallTime
+	a.VisitSync = combineVisitSync(a.VisitSync, b.VisitSync, 1)
 	a.PrefetchStats = a.PrefetchStats.add(b.PrefetchStats, 1)
 	return a
 }
@@ -788,6 +816,12 @@ func (t *TeacherForced) newResult(p string, h refHeader, elapsed time.Duration, 
 	ps := s.PrefetchStats
 	r.Prefetch = s.Prefetch
 	r.ReadWaitMs = s.PerToken(float64(s.ReadWait.Microseconds()) / 1e3)
+	ms := func(d time.Duration) float64 { return s.PerToken(float64(d.Microseconds()) / 1e3) }
+	r.SyncsPerToken = s.PerToken(float64(s.RoutingSyncs))
+	r.SyncWaitMs, r.HostMs, r.InstallMs = ms(s.SyncWait), ms(s.HostTime), ms(s.InstallTime)
+	for _, d := range s.VisitSync {
+		r.VisitSyncMs = append(r.VisitSyncMs, ms(d))
+	}
 	r.PrefetchReads, r.PrefetchMB = s.PerToken(float64(ps.Reads)), s.PerToken(float64(ps.Bytes)/1e6)
 	r.StagedHits, r.InflightHits, r.Takeovers = s.PerToken(float64(ps.StagedHits)), s.PerToken(float64(ps.InflightHit)), s.PerToken(float64(ps.Takeovers))
 	r.WastedReads, r.PoolFull = s.PerToken(float64(ps.Wasted)), s.PerToken(float64(ps.PoolFull))

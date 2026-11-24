@@ -339,7 +339,9 @@ func (s *expertSlots) exactForward(e routedExperts, flat, selection, logits *mlx
 	if c.pf.active() || c.events.decoding() {
 		weightArray = weights.AsType(mlx.DTypeFloat32)
 	}
+	syncStart := time.Now()
 	evalWith([]*mlx.Array{idArray}, append(scores, weightArray))
+	defer c.hostDone(c.syncDone(syncStart))
 	ids := idArray.Ints()
 	rows := flat.Dim(0)
 	need := slices.Compact(sortedCopy(ids))
@@ -413,6 +415,8 @@ func (s *expertSlots) load(need []int32) {
 		c.pf.flush()
 		return
 	}
+	loadStart := time.Now()
+	defer func() { c.loadSpent += time.Since(loadStart) }()
 	var victims []int
 	for slot, e := range s.slotExpert {
 		if !s.pinned[slot] && (e < 0 || !slices.Contains(need, int32(e))) {
@@ -439,6 +443,8 @@ func (s *expertSlots) load(need []int32) {
 		panic(fmt.Sprintf("Inkling2 expert cache: %v", err))
 	}
 	c.events.loaded(missing, fetched, wait)
+	installStart := time.Now()
+	defer func() { c.addInstall(time.Since(installStart)) }()
 	// Nothing queued may still read the bank, or the writes would copy it.
 	// The routing just synchronized, so this wait is short.
 	if !s.idle() {

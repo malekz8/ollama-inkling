@@ -26,7 +26,12 @@ type targetModel struct {
 	tok       *tokenizer.Tokenizer
 	Vision    *visionEncoder
 	draftTaps []int
-	skipped   []string
+	// trainedPlan is the checkpoint's own visit plan; plan is shorter when
+	// OLLAMA_INKLING_PASSES drops passes. loopOmega is the LoopCD-Hidden
+	// strength (loopcd.go), 0 when off.
+	trainedPlan []layerVisit
+	loopOmega   float32
+	skipped     []string
 	// experts is the SSD expert cache of an oQ checkpoint, nil when every
 	// expert loads into RAM.
 	experts *expertCache
@@ -79,6 +84,17 @@ func newModel(root *model.Root) (model.Model, error) {
 	if err := cfg.Text.validate(); err != nil {
 		return nil, err
 	}
+	loop, err := loopSettingsFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	trained, err := cfg.Text.executionPlan()
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Text, err = cfg.Text.withPasses(loop.passes); err != nil {
+		return nil, err
+	}
 	plan, err := cfg.Text.executionPlan()
 	if err != nil {
 		return nil, err
@@ -105,7 +121,10 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, fmt.Errorf("parse Inkling2 tokenizer: %w", err)
 	}
 
-	m := &targetModel{config: cfg.Text, plan: plan, tok: tok, markers: chatMarkersFrom(tok)}
+	m := &targetModel{config: cfg.Text, plan: plan, trainedPlan: trained, loopOmega: loop.omega, tok: tok, markers: chatMarkersFrom(tok)}
+	if len(plan) != len(trained) || loop.omega != 0 {
+		slog.Info("Inkling2 loop decoding", "visits", len(plan), "trained_visits", len(trained), "loopcd_omega", loop.omega)
+	}
 	tiers, err := loadKVTiers()
 	if err != nil {
 		return nil, err
@@ -251,7 +270,7 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 	m.observePins(b, caches)
 	embeddings := m.embedTokens(b.InputIDs)
 	state := residualStream{partial: m.imageEmbeddings(b, embeddings)}
-	var prelude residualStream
+	var prelude, firstPass residualStream
 	var previous []*mlx.Array
 	features := make([]*mlx.Array, 0, len(m.draftTaps))
 	for i, visit := range m.plan {
@@ -259,10 +278,18 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 			if visit.pass == 0 {
 				prelude = state
 			} else {
+				if visit.pass == 1 {
+					firstPass = state
+				}
 				blocks := state.blocks[len(prelude.blocks)+1:]
 				previous = append(slices.Clone(blocks), state.partial)
 				state = prelude
 			}
+		}
+		// LoopCD-Hidden: the coda reads the last pass pushed away from the
+		// first. Blocks up to the prelude's partial are shared by every pass.
+		if loop := m.config.Loop; loop != nil && m.loopOmega != 0 && visit.layer == loop.End && visit.pass == 0 && firstPass.partial != nil {
+			state = contrastPasses(state, firstPass, len(prelude.blocks)+1, m.loopOmega)
 		}
 		if len(features) < len(m.draftTaps) && i == m.draftTaps[len(features)] {
 			features = append(features, state.partial)

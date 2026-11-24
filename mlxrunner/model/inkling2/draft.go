@@ -91,6 +91,13 @@ func newDraft(root *model.Root, target model.Model) (model.DraftModel, error) {
 		cfg.StateWidth <= 0 || cfg.HeadType != "rnn_hidden" || cfg.QueryBias || cfg.OutputBias {
 		return nil, fmt.Errorf("unsupported Inkling2 MTP configuration")
 	}
+	if m.trainedPlan != nil {
+		taps, err := remapTaps(cfg.Taps, m.trainedPlan, m.plan)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Taps = taps
+	}
 	if len(cfg.Taps) == 0 || !slices.IsSorted(cfg.Taps) || cfg.Taps[0] < 0 ||
 		cfg.Taps[len(cfg.Taps)-1] != len(m.plan) || len(slices.Compact(slices.Clone(cfg.Taps))) != len(cfg.Taps) {
 		return nil, fmt.Errorf("invalid Inkling2 MTP target visits %v", cfg.Taps)

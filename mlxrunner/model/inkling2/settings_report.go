@@ -214,6 +214,23 @@ func Settings(params map[string]any) []api.InklingSetting {
 		}
 	}
 
+	// --- loop decoding (loopcd.go) ------------------------------------------
+	const lp = "loop"
+	ls, lsErr := loopSettingsFromEnv()
+	passes := "checkpoint"
+	if ls.passes > 0 {
+		passes = strconv.Itoa(ls.passes)
+	}
+	pr := add(lp, envLoopPasses, passes, "checkpoint", "core loop passes to run (2 skips 12 of 48 visits); fixed per load")
+	om := add(lp, envLoopCD, strconv.FormatFloat(float64(ls.omega), 'g', -1, 32), "0", "LoopCD-Hidden strength before the coda; 0 is off, generation works near 0.2-0.3")
+	if lsErr != nil {
+		if strings.Contains(lsErr.Error(), envLoopPasses) {
+			pr.Value, pr.Error = os.Getenv(envLoopPasses), lsErr.Error()
+		} else {
+			om.Value, om.Error = os.Getenv(envLoopCD), lsErr.Error()
+		}
+	}
+
 	// --- memory and debugging -----------------------------------------------
 	const mem, dbg = "memory", "debug"
 	add(mem, envMLXCacheMB, strconv.Itoa(mlxCacheLimitMB())+" MB", strconv.Itoa(defaultMLXCacheMB)+" MB", "cap on MLX's reusable buffer pool").Unused = noCache
