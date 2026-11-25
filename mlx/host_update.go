@@ -79,3 +79,20 @@ func (t *Array) DataPointer() uintptr {
 	Eval(t)
 	return uintptr(unsafe.Pointer(mlxCheck(C.mlx_array_data_uint8(t.ctx))))
 }
+
+// HostView returns a writable view of an evaluated, row-contiguous array's
+// bytes in unified memory, or nil when the array is not row-contiguous. The
+// caller must make sure no queued or running GPU work uses the array while it
+// writes (synchronize the stream first) and that no other array shares the
+// buffer; MLX does not see the write.
+func (t *Array) HostView() []byte {
+	Eval(t)
+	var contiguous C.bool
+	mlxCheck(C._mlx_array_is_row_contiguous(&contiguous, t.ctx))
+	n := t.NumBytes()
+	if !bool(contiguous) || n == 0 {
+		return nil
+	}
+	data := mlxCheck(C.mlx_array_data_uint8(t.ctx))
+	return unsafe.Slice((*byte)(unsafe.Pointer(data)), n)
+}

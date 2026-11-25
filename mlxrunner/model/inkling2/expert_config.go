@@ -38,6 +38,7 @@ const (
 	envPrefetchDepth    = "OLLAMA_INKLING_PREFETCH_DEPTH"
 	envPrefetchMB       = "OLLAMA_INKLING_PREFETCH_MB"
 	envPrefetchCooc     = "OLLAMA_INKLING_PREFETCH_COOC"
+	envDirectSlots      = "OLLAMA_INKLING_DIRECT_SLOTS"
 
 	// expertModeParameter is the Modelfile parameter (PARAMETER expert_mode
 	// exact|fast) read from the model's params layer at load.
@@ -113,6 +114,10 @@ type expertCacheConfig struct {
 	// DraftRows is the SSD-aware speculative verify policy
 	// (expert_draft_rows.go); off by default.
 	DraftRows draftRowPolicy
+	// DirectSlots writes read experts straight into the slot banks' unified
+	// memory (expert_slots.go loadDirect) instead of through a staging buffer
+	// and an MLX slice update. Same bytes; on by default.
+	DirectSlots bool
 }
 
 type fastPolicy int
@@ -146,7 +151,7 @@ func (p fastPolicy) String() string {
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):
@@ -289,6 +294,15 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 			}
 			*setting.dst = n
 		}
+	}
+	switch v := os.Getenv(envDirectSlots); v {
+	case "":
+	case "1", "on", "true":
+		cfg.DirectSlots = true
+	case "0", "off", "false":
+		cfg.DirectSlots = false
+	default:
+		return cfg, false, fmt.Errorf("%s=%q: want on or off", envDirectSlots, v)
 	}
 	cfg.Prefetch.NSet = os.Getenv(envPrefetchN) != ""
 	return cfg, cfg.BudgetBytes > 0, nil

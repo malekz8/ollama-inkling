@@ -101,13 +101,7 @@ func (s *expertSlots) idle() bool {
 // install writes one expert's bytes into a slot and maps the expert to it.
 func (s *expertSlots) install(slot, expert int, parts [expertParts][]byte) {
 	s.writeSlot(slot, parts)
-	if old := s.slotExpert[slot]; old >= 0 {
-		s.expertSlot[old] = -1
-		s.resident--
-	}
-	s.slotExpert[slot], s.expertSlot[expert] = expert, slot
-	s.resident++
-	s.dirty = true
+	s.adopt(slot, expert)
 }
 
 // writeSlot replaces each bank array by its slice update; an array that
@@ -435,6 +429,10 @@ func (s *expertSlots) load(need []int32) {
 	if len(victims) < len(missing) {
 		panic(fmt.Sprintf("Inkling2 expert cache layer %d: %d missing experts for %d free slots", s.layer, len(missing), len(victims)))
 	}
+	if views, ok := s.slotViews(); ok {
+		s.loadDirect(missing, victims, views)
+		return
+	}
 	start := time.Now()
 	fetched, err := c.fetchExperts(s.layer, missing)
 	wait := time.Since(start)
@@ -457,6 +455,76 @@ func (s *expertSlots) load(need []int32) {
 	}
 	s.syncMaps()
 	c.countLoads(len(missing))
+}
+
+// slotViews returns host views of the slot banks' buffers when slot writes
+// may go straight into them (OLLAMA_INKLING_DIRECT_SLOTS, on by default):
+// every bank array row-contiguous with one stride per slot. nil falls back to
+// the MLX slice updates.
+func (s *expertSlots) slotViews() ([expertParts][]byte, bool) {
+	var views [expertParts][]byte
+	if !s.cache.cfg.DirectSlots {
+		return views, false
+	}
+	tensors := s.cache.store.layers[s.layer].tensors()
+	for i, arr := range s.arrays() {
+		v := arr.HostView()
+		if v == nil || int64(len(v)) != int64(len(s.slotExpert))*tensors[i].stride {
+			return views, false
+		}
+		views[i] = v
+	}
+	return views, true
+}
+
+// slotPart returns one slot's bytes of a bank view.
+func slotPart(view []byte, slot int, stride int64) []byte {
+	at := int64(slot) * stride
+	return view[at : at+stride : at+stride]
+}
+
+// loadDirect is load's tail for host-writable banks: once nothing queued
+// reads the banks, on-demand reads land in the victims' slots and staged
+// experts are copied there, with no staging buffer and no MLX update. The
+// bytes are the same as the slice updates write.
+func (s *expertSlots) loadDirect(missing, victims []int, views [expertParts][]byte) {
+	c := s.cache
+	start := time.Now()
+	if !s.idle() {
+		mlx.Eval(s.marker)
+	}
+	mlx.DefaultStream().Synchronize()
+	tensors := c.store.layers[s.layer].tensors()
+	dsts := make([][expertParts][]byte, len(missing))
+	for i := range missing {
+		for p := range views {
+			dsts[i][p] = slotPart(views[p], victims[i], tensors[p].stride)
+		}
+	}
+	fetched, err := c.fetchInto(s.layer, missing, dsts)
+	wait := time.Since(start)
+	c.addReadWait(wait)
+	if err != nil {
+		panic(fmt.Sprintf("Inkling2 expert cache: %v", err))
+	}
+	c.events.loaded(missing, fetched, wait)
+	for i, e := range missing {
+		s.adopt(victims[i], e)
+	}
+	c.directLoads += len(missing)
+	s.syncMaps()
+	c.countLoads(len(missing))
+}
+
+// adopt maps expert to slot after its bytes were written there directly.
+func (s *expertSlots) adopt(slot, expert int) {
+	if old := s.slotExpert[slot]; old >= 0 {
+		s.expertSlot[old] = -1
+		s.resident--
+	}
+	s.slotExpert[slot], s.expertSlot[expert] = expert, slot
+	s.resident++
+	s.dirty = true
 }
 
 // segmented runs a visit whose experts do not fit the evictable slots in

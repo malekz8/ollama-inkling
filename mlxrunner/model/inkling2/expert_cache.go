@@ -165,6 +165,7 @@ type expertCache struct {
 	// checkInPlace (tests) counts slot writes that moved a bank's buffer.
 	checkInPlace bool
 	bankCopies   int
+	directLoads  int // experts written straight into slot memory
 
 	buffers map[int64]*sync.Pool
 

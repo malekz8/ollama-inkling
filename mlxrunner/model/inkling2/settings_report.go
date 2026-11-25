@@ -194,6 +194,12 @@ func Settings(params map[string]any) []api.InklingSetting {
 		nv.Value, nv.Error = os.Getenv(envNVFP4), nvErr.Error()
 	}
 
+	ds := "on"
+	if !cfg.DirectSlots {
+		ds = "off"
+	}
+	expert(ex, envDirectSlots, ds, "on", "write read experts straight into the slot banks (same bytes, fewer copies)").Unused = noCache
+
 	// --- thinking -----------------------------------------------------------
 	const th = "thinking"
 	tb, tbErr := thinkBiasFromEnv()

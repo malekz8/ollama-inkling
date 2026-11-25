@@ -293,7 +293,7 @@ func (ev *expertEvents) loaded(missing []int, fetched []fetchedExpert, wait time
 	}
 	for i, x := range missing {
 		e.loaded.set(x)
-		if fetched[i].staged != nil {
+		if fetched[i].staged != nil || fetched[i].prefetched {
 			e.prefetched.set(x)
 		}
 	}

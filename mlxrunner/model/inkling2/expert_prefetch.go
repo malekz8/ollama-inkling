@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"container/list"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -576,6 +577,54 @@ type fetchedExpert struct {
 	parts  [expertParts][]byte
 	buf    []byte
 	staged *stagedEntry
+	// prefetched marks a direct-slot fetch served by the staging pool
+	// (its entry is already released).
+	prefetched bool
+}
+
+// fetchInto is fetchExperts writing straight into dsts, one expert's six
+// part views each (its slot in the banks): on-demand reads land there, and a
+// staged expert is copied there from the pool. The returned entries hold
+// nothing to release.
+func (c *expertCache) fetchInto(layer int, missing []int, dsts [][expertParts][]byte) ([]fetchedExpert, error) {
+	out := make([]fetchedExpert, len(missing))
+	errs := make([]error, len(missing))
+	var wg sync.WaitGroup
+	read := func(i int) {
+		wg.Add(1)
+		c.store.submit(layer, missing[i], dsts[i], func(err error) {
+			errs[i] = err
+			wg.Done()
+		})
+	}
+	var staged []*stagedEntry
+	for i, e := range missing {
+		out[i] = fetchedExpert{parts: dsts[i]}
+		st := c.pf.pool.take(stageKey{layer, e})
+		staged = append(staged, st)
+		if st == nil {
+			read(i)
+		}
+	}
+	c.pf.flush()
+	for i, st := range staged {
+		if st == nil {
+			continue
+		}
+		<-st.done
+		if st.err != nil {
+			c.pf.pool.release(st)
+			read(i)
+			continue
+		}
+		for p, src := range c.store.split(layer, st.buf) {
+			copy(dsts[i][p], src)
+		}
+		c.pf.pool.release(st)
+		out[i].prefetched = true
+	}
+	wg.Wait()
+	return out, errors.Join(errs...)
 }
 
 // fetchExperts returns the bytes of missing experts of a layer: staged
