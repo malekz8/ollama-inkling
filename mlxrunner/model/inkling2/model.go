@@ -47,9 +47,12 @@ type targetModel struct {
 	markers   chatMarkers
 	pinWarned bool
 
-	Embed         nn.EmbeddingLayer
-	EmbedNorm     *mlx.Array
-	OutputNorm    *mlx.Array
+	Embed      nn.EmbeddingLayer
+	EmbedNorm  *mlx.Array
+	OutputNorm *mlx.Array
+	// FP32 copies of the norm weights (fuse.go), nil before LoadWeights.
+	EmbedNormF32  *mlx.Array
+	OutputNormF32 *mlx.Array
 	OutputQuery   *mlx.Array
 	Output        nn.LinearLayer
 	CompactOutput *mlx.Array
@@ -68,6 +71,9 @@ type decoderLayer struct {
 	FeedForwardOutput  shortConv
 	MessageProjections []messageGate
 	MessageQueries     *mlx.Array
+	// FP32 copies of the norm weights (fuse.go).
+	AttentionNormF32   []*mlx.Array
+	FeedForwardNormF32 *mlx.Array
 }
 
 const numVisitCaches = 5
@@ -89,6 +95,9 @@ func newModel(root *model.Root) (model.Model, error) {
 	}
 	loop, err := loopSettingsFromEnv()
 	if err != nil {
+		return nil, err
+	}
+	if _, err := fuseFromEnv(); err != nil {
 		return nil, err
 	}
 	trained, err := cfg.Text.executionPlan()
@@ -277,7 +286,7 @@ func (m *targetModel) NewCaches() []cache.Cache {
 }
 
 func (m *targetModel) embedTokens(ids *mlx.Array) *mlx.Array {
-	return modelRMS(m.Embed.Forward(ids), m.EmbedNorm, m.config.NormEps)
+	return modelRMS(m.Embed.Forward(ids), f32Weight(m.EmbedNorm, m.EmbedNormF32), m.config.NormEps)
 }
 
 func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
@@ -349,7 +358,7 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 				"cache_gb", float64(mlx.CacheMemory())/1e9, "bank_copies", copies)
 		}
 	}
-	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), m.OutputNorm, m.config.NormEps)
+	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), f32Weight(m.OutputNorm, m.OutputNormF32), m.config.NormEps)
 	if splitProfiling {
 		splitMark(&splitTimes.Tail, hidden)
 		splitTimes.Forwards++
@@ -385,12 +394,12 @@ func (m *targetModel) shortVocabularyProjection(hidden *mlx.Array) *mlx.Array {
 
 func (m *targetModel) Unembed(hidden *mlx.Array) *mlx.Array {
 	if logits := m.shortVocabularyProjection(hidden); logits != nil {
-		return softcap(logits, m.config.LogitCap)
+		return headSoftcap(logits, m.config.LogitCap)
 	}
 	if m.fp32Output {
 		hidden = hidden.AsType(mlx.DTypeFloat32)
 	}
-	return softcap(projectTarget(m.Output, hidden).AsType(mlx.DTypeFloat32), m.config.LogitCap)
+	return headSoftcap(projectTarget(m.Output, hidden).AsType(mlx.DTypeFloat32), m.config.LogitCap)
 }
 
 func modelRMS(x, weight *mlx.Array, epsilon float32) *mlx.Array {
@@ -409,17 +418,33 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 			}
 		}
 	}
+	var normIn, normWeight *mlx.Array
 	for index, input := range inputs {
 		if messages != nil {
 			input = l.MessageProjections[index].apply(input, selectMessage(messages, index))
 		}
-		inputs[index] = modelRMS(input, l.AttentionNorm[index], cfg.NormEps)
+		weight := l.attentionNorm(index)
+		if fuseKernels && index > 0 && input == normIn && weight == normWeight {
+			// A local layer's q, k and v inputs are one array with one norm.
+			inputs[index] = inputs[index-1]
+			continue
+		}
+		normIn, normWeight = input, weight
+		inputs[index] = modelRMS(input, weight, cfg.NormEps)
 	}
 	splitMark(&splitTimes.Pre, inputs[:]...)
 	attention := l.Attention.forward(inputs[0], inputs[1], inputs[2], b, caches[0], caches[1], caches[2])
-	attention = l.AttentionOutput.forward(attention, nil, b, caches[3])
-	splitMark(&splitTimes.Attention, attention)
-	subtotal := state.afterAttention(attention, boundary)
+	var subtotal residualStream
+	if add := fusedConvAdd(mlx.DTypeFloat32); add != nil && !boundary && l.AttentionOutput.Dynamic == nil {
+		// afterAttention's FP32 add, inside the output convolution's kernel.
+		subtotal = state
+		subtotal.partial = l.AttentionOutput.forwardAdd(add, attention, state.partial, b, caches[3])
+		splitMark(&splitTimes.Attention, subtotal.partial)
+	} else {
+		attention = l.AttentionOutput.forward(attention, nil, b, caches[3])
+		splitMark(&splitTimes.Attention, attention)
+		subtotal = state.afterAttention(attention, boundary)
+	}
 	ffnInput := subtotal.mix(l.FeedForwardQuery, cfg.NormalizeResidualValues)
 	if messages != nil {
 		ffnInput = l.MessageProjections[3].apply(ffnInput, selectMessage(messages, 3))
@@ -430,9 +455,13 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 		// visits' norms and routers.
 		s.cache.pf.ffnInput = ffnInput
 	}
-	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.FeedForwardNorm, cfg.NormEps), pass)
-	ffn = l.FeedForwardOutput.forward(ffn, nil, b, caches[4])
-	subtotal.partial = mlx.Add(subtotal.partial.AsType(mlx.DTypeFloat32), ffn.AsType(mlx.DTypeFloat32)).AsType(state.partial.DType())
+	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.feedForwardNorm(), cfg.NormEps), pass)
+	if add := fusedConvAdd(state.partial.DType()); add != nil && l.FeedForwardOutput.Dynamic == nil {
+		subtotal.partial = l.FeedForwardOutput.forwardAdd(add, ffn, subtotal.partial, b, caches[4])
+	} else {
+		ffn = l.FeedForwardOutput.forward(ffn, nil, b, caches[4])
+		subtotal.partial = mlx.Add(subtotal.partial.AsType(mlx.DTypeFloat32), ffn.AsType(mlx.DTypeFloat32)).AsType(state.partial.DType())
+	}
 	if splitProfiling {
 		splitMark(&splitTimes.MoE, subtotal.partial)
 		splitTimes.Visits++

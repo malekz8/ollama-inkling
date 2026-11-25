@@ -24,10 +24,15 @@ type selfAttention struct {
 
 func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer) *mlx.Array {
 	rows, tokens := qInput.Dim(0), qInput.Dim(1)
-	q := projectTarget(a.Query, qInput).Reshape(rows, tokens, a.heads, a.headDim)
-	k := a.KeyConv.forward(projectTarget(a.Key, kInput), kInput, b, keyCache).Reshape(rows, tokens, a.kvHeads, a.headDim)
-	v := a.ValueConv.forward(projectTarget(a.Value, vInput), vInput, b, valueCache).Reshape(rows, tokens, a.kvHeads, a.headDim)
-	r := projectTarget(a.Relative, qInput).Reshape(rows, tokens, a.heads, a.PositionProjection.Dim(0))
+	// Projections of one input share its padded row tiles (projectTargets).
+	p := projectGrouped([]targetProjection{
+		{a.Query, qInput}, {a.Relative, qInput}, {a.Sink, qInput}, {a.Gate, qInput},
+		{a.Key, kInput}, {a.KeyConv.Dynamic, kInput}, {a.Value, vInput}, {a.ValueConv.Dynamic, vInput},
+	})
+	q := p[0].Reshape(rows, tokens, a.heads, a.headDim)
+	k := a.KeyConv.forwardProjected(p[4], p[5], b, keyCache).Reshape(rows, tokens, a.kvHeads, a.headDim)
+	v := a.ValueConv.forwardProjected(p[6], p[7], b, valueCache).Reshape(rows, tokens, a.kvHeads, a.headDim)
+	r := p[1].Reshape(rows, tokens, a.heads, a.PositionProjection.Dim(0))
 	var tau *mlx.Array
 	if a.window == 0 && a.logFloor > 0 && a.logAlpha != 0 {
 		offsets := mlx.FromValues(b.SeqOffsets, rows, 1)
@@ -41,7 +46,7 @@ func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch
 	v = mlx.RMSNormFn(v, nil, a.rmsEpsilon).Transpose(0, 2, 1, 3)
 	r = clipL2(r, a.RelativeScale, tau, a.relativeClip)
 	table := r.Matmul(a.PositionProjection).Transpose(0, 2, 1, 3)
-	sink := projectTarget(a.Sink, qInput).Transpose(0, 2, 1).ExpandDims(-1)
+	sink := p[2].Transpose(0, 2, 1).ExpandDims(-1)
 
 	var history *nn.KVHistory
 	if kvCache != nil {
@@ -50,7 +55,7 @@ func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch
 	scale := float32(1 / math.Sqrt(float64(a.headDim)))
 	attended := relativeSDPA(b, q, k, v, table, sink, history, a.window, scale)
 	attended = attended.Transpose(0, 2, 1, 3).Reshape(rows, tokens, a.heads*a.headDim)
-	gate := projectTarget(a.Gate, qInput)
+	gate := p[3]
 	if mlx.MetalIsAvailable() && gate.DType() == qInput.DType() {
 		return projectTarget(a.Output, compiledAttentionGate(attended, gate))
 	}
@@ -207,4 +212,33 @@ func relativeBiasGraph(table, sink *mlx.Array, keys int) *mlx.Array {
 	// Shifting the real logits by the token's sink value lets the kernel use
 	// a single zero-logit sink per head with the same softmax denominator.
 	return bias.Subtract(sink.AsType(mlx.DTypeFloat32))
+}
+
+type targetProjection struct {
+	layer nn.LinearLayer
+	input *mlx.Array
+}
+
+// projectGrouped projects each input (nil layers give nil), one
+// projectTargets call per distinct input array.
+func projectGrouped(projections []targetProjection) []*mlx.Array {
+	out := make([]*mlx.Array, len(projections))
+	done := make([]bool, len(projections))
+	for i, p := range projections {
+		if done[i] || p.layer == nil {
+			continue
+		}
+		var layers []nn.LinearLayer
+		var at []int
+		for j := i; j < len(projections); j++ {
+			if !done[j] && projections[j].layer != nil && projections[j].input == p.input {
+				layers, at = append(layers, projections[j].layer), append(at, j)
+				done[j] = true
+			}
+		}
+		for n, result := range projectTargets(p.input, layers...) {
+			out[at[n]] = result
+		}
+	}
+	return out
 }

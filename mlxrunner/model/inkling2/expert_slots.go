@@ -631,7 +631,7 @@ func (s *expertSlots) routeOutputs(e routedExperts, flat, weights *mlx.Array, id
 	inputRows := mlx.FromValues(tokenRows, b)
 	scores := mlx.Take(weights.Reshape(-1), mlx.FromValues(pairs, b), 0).Reshape(b, 1)
 	weighted := e.gateUpInput(flat, indices, inputRows, scores, grouped)
-	down := e.Down.project(weighted, indices, nil, grouped).Squeeze(2).AsType(mlx.DTypeFloat32).Reshape(b, flat.Dim(1))
+	down := e.downProject(weighted, indices, grouped).Reshape(b, flat.Dim(1))
 	if b > n {
 		down = down.Slice(mlx.Slice(0, n), mlx.Slice())
 	}

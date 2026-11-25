@@ -43,3 +43,43 @@ func projectTarget(projection nn.LinearLayer, x *mlx.Array) *mlx.Array {
 	}
 	return out.Reshape(rows, tokens, out.Dim(1))
 }
+
+// projectTargets is projectTarget for each projection of one input. With
+// fusion on, the input's row tiles are reshaped and padded once for all of
+// them; each projection sees the same tiles, so the results are unchanged.
+func projectTargets(x *mlx.Array, projections ...nn.LinearLayer) []*mlx.Array {
+	out := make([]*mlx.Array, len(projections))
+	if !fuseKernels || len(projections) < 2 || x.NumDims() != 3 || x.Dim(1) > shortTargetRows || x.Dim(0)*x.Dim(1) == 0 {
+		for i, p := range projections {
+			out[i] = projectTarget(p, x)
+		}
+		return out
+	}
+	rows, tokens, hidden := x.Dim(0), x.Dim(1), x.Dim(2)
+	total := rows * tokens
+	flat := x.Reshape(total, hidden)
+	results := make([][]*mlx.Array, len(projections))
+	for begin := 0; begin < total; begin += shortTargetRows {
+		end := min(total, begin+shortTargetRows)
+		n := end - begin
+		tile := flat.Slice(mlx.Slice(begin, end), mlx.Slice())
+		if n < shortTargetRows {
+			tile = mlx.PadConstant(tile, []int{0}, []int{0}, []int{shortTargetRows - n})
+		}
+		for i, p := range projections {
+			result := p.Forward(tile)
+			if n < shortTargetRows {
+				result = result.Slice(mlx.Slice(0, n), mlx.Slice())
+			}
+			results[i] = append(results[i], result)
+		}
+	}
+	for i, parts := range results {
+		joined := parts[0]
+		if len(parts) > 1 {
+			joined = mlx.Concatenate(parts, 0)
+		}
+		out[i] = joined.Reshape(rows, tokens, joined.Dim(1))
+	}
+	return out
+}

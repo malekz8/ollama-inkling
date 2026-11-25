@@ -123,6 +123,13 @@ func routeExperts(logits, bias *mlx.Array, topK int, scale float32) (indices, we
 // routerSelection is the score the top-k selection ranks; the routing weights
 // come from the logits of the chosen experts.
 func routerSelection(logits, bias *mlx.Array) *mlx.Array {
+	if bias != nil && fuseKernels && mlx.MetalIsAvailable() {
+		return compiledSelection(logits, bias)[0]
+	}
+	return routerSelectionGraph(logits, bias)
+}
+
+func routerSelectionGraph(logits, bias *mlx.Array) *mlx.Array {
 	selection := logits.Sigmoid()
 	if bias != nil {
 		selection = selection.Add(bias)
@@ -133,7 +140,12 @@ func routerSelection(logits, bias *mlx.Array) *mlx.Array {
 func routeFromSelection(selection, logits *mlx.Array, topK int, scale float32) (indices, weights *mlx.Array) {
 	indices = mlx.Argpartition(mlx.Neg(selection), topK-1, -1).Slice(mlx.Slice(), mlx.Slice(0, topK))
 	chosen := logits.TakeAlongAxis(indices, -1)
-	logWeights := mlx.Neg(mlx.Softplus(mlx.Neg(chosen)))
+	var logWeights *mlx.Array
+	if fuseKernels && chosen.DType() == mlx.DTypeFloat32 && mlx.MetalIsAvailable() {
+		logWeights = compiledLogSigmoid(chosen)[0]
+	} else {
+		logWeights = mlx.Neg(mlx.Softplus(mlx.Neg(chosen)))
+	}
 	return indices, mlx.MulScalar(mlx.SoftmaxAxis(logWeights, -1, true), scale)
 }
 
@@ -197,23 +209,45 @@ func (e routedExperts) combine(flat, indices, weights *mlx.Array, grouped bool) 
 		weights = mlx.Take(weights.Reshape(-1), order, 0).Reshape(-1, 1)
 	}
 	weighted := e.gateUpInput(flat, indices, inputRows, weights, grouped)
-	down := e.Down.project(weighted, indices, nil, grouped).Squeeze(2).AsType(mlx.DTypeFloat32)
+	down := e.downProject(weighted, indices, grouped)
 	if grouped {
 		down = mlx.Take(down.Reshape(-1, width), inverse, 0).Reshape(rows, e.topK, width)
 	}
 	return mlx.Sum(down, 1, false).AsType(flat.DType())
 }
 
+// downProject is the down projection of the weighted SwiGLU rows in FP32,
+// [routes..., width] with the projection's singleton row removed.
+func (e routedExperts) downProject(weighted, indices *mlx.Array, grouped bool) *mlx.Array {
+	d := e.Down
+	if fuseKernels && mlx.MetalIsAvailable() && weighted.DType() == mlx.DTypeBFloat16 &&
+		!d.affine() && !d.WeightOnly && d.BlockScales != nil && d.Maxima != nil {
+		// project's NVFP4 outer scale and BF16 rounding, then the FP32 widening,
+		// in one kernel after the gather.
+		result, xmax := d.nvfp4Inner(weighted, indices, nil, grouped)
+		return compiledDownEpilogue(result, xmax, d.Maxima, d.Denominator, indices)[0].Squeeze(2)
+	}
+	return d.project(weighted, indices, nil, grouped).Squeeze(2).AsType(mlx.DTypeFloat32)
+}
+
 // Fuse the checkpoint's NVFP4 outer scale, projection rounding and SwiGLU
 // pointwise operations after the Metal gather.
 func (e routedExperts) gateUpInput(flat, indices, inputRows, scores *mlx.Array, grouped bool) *mlx.Array {
 	x := flat.ExpandDims(1).ExpandDims(1)
+	// A slot bank (SSD expert cache) holds fewer than the 128 experts; its
+	// global scales are indexed by slot like its codes.
+	experts := e.GateUp.Weight != nil && (e.GateUp.Weight.Dim(0) == 128 || (fuseKernels && e.Slots != nil))
 	if mlx.MetalIsAvailable() && flat.DType() == mlx.DTypeBFloat16 && flat.Dim(1) == 2304 &&
-		e.GateUp.BlockScales != nil && e.GateUp.Maxima != nil && !e.GateUp.WeightOnly && e.GateUp.Weight.Dim(0) == 128 && e.GateUp.Weight.Dim(1) == 2304 &&
+		e.GateUp.BlockScales != nil && e.GateUp.Maxima != nil && !e.GateUp.WeightOnly && experts && e.GateUp.Weight.Dim(1) == 2304 &&
 		e.topK == 8 && e.gateCap == 4 && e.upCap == 25 {
 		inner, xmax := e.GateUp.nvfp4Inner(x, indices, inputRows, grouped)
 		gate, up := splitGateUp(inner)
 		return compiledGateUpEpilogue(gate, up, xmax, e.GateUp.Maxima, e.GateUp.Denominator, indices, scores)[0]
+	}
+	if fuseKernels && mlx.MetalIsAvailable() {
+		// The projection's FP32 widening and the SwiGLU in one kernel.
+		gate, up := splitGateUp(e.GateUp.project(x, indices, inputRows, grouped))
+		return compiledSwiGLU(e.gateCap, e.upCap, flat.DType())(gate, up, scores)[0]
 	}
 	paired := e.GateUp.project(x, indices, inputRows, grouped).AsType(mlx.DTypeFloat32)
 	gate, up := splitGateUp(paired)

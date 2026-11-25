@@ -11,9 +11,19 @@ import (
 const textPrefix = "model.llm."
 
 func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
+	var err error
 	if isOQLayout(tensors) {
-		return m.loadOQWeights(tensors)
+		err = m.loadOQWeights(tensors)
+	} else {
+		err = m.loadPublisherWeights(tensors)
 	}
+	if err == nil {
+		m.hoistNormWeights()
+	}
+	return err
+}
+
+func (m *targetModel) loadPublisherWeights(tensors map[string]*mlx.Array) error {
 	reader := weightReader{tensors: tensors}
 	c := m.config
 	embedding := reader.tensor(textPrefix+"embed.weight", c.VocabSize, c.HiddenSize)

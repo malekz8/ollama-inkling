@@ -252,6 +252,13 @@ func Settings(params map[string]any) []api.InklingSetting {
 		}
 	}
 
+	// --- kernels (fuse.go) ----------------------------------------------------
+	fuseOn, fuseErr := fuseFromEnv()
+	fz := add("kernels", envFuse, onOff(fuseOn), "on", "fused small elementwise kernels in the decode graph (bit-identical); off runs the unfused graph")
+	if fuseErr != nil {
+		fz.Value, fz.Error = os.Getenv(envFuse), fuseErr.Error()
+	}
+
 	// --- memory and debugging -----------------------------------------------
 	const mem, dbg = "memory", "debug"
 	add(mem, envMLXCacheMB, strconv.Itoa(mlxCacheLimitMB())+" MB", strconv.Itoa(defaultMLXCacheMB)+" MB", "cap on MLX's reusable buffer pool").Unused = noCache

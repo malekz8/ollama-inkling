@@ -17,6 +17,31 @@ type shortConv struct {
 }
 
 func (s shortConv) forward(x, conditioning *mlx.Array, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
+	var dynamic *mlx.Array
+	if s.Dynamic != nil {
+		dynamic = projectTarget(s.Dynamic, conditioning)
+	}
+	return s.forwardProjected(x, dynamic, b, layerCache)
+}
+
+// forwardProjected is forward with the per-token tap projection already
+// applied to the conditioning input (nil for fixed taps).
+func (s shortConv) forwardProjected(x, dynamic *mlx.Array, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
+	inputs := s.tapInputs(x, dynamic, b, layerCache)
+	if mlx.MetalIsAvailable() {
+		return compiledConvTaps(inputs...)[0]
+	}
+	return convTaps(inputs...)[0]
+}
+
+// forwardAdd is forward of fixed taps followed by add (fusedConvAdd): the
+// output added to residual in FP32, in one kernel.
+func (s shortConv) forwardAdd(add mlx.CompileFunc, x, residual *mlx.Array, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
+	return add(append(s.tapInputs(x, nil, b, layerCache), residual)...)[0]
+}
+
+// tapInputs advances the cache and returns convTaps' inputs.
+func (s shortConv) tapInputs(x, dynamic *mlx.Array, b *batch.Batch, layerCache cache.Layer) []*mlx.Array {
 	rows, tokens, channels := x.Dim(0), x.Dim(1), x.Dim(2)
 	taps := s.Weight.Dim(0)
 	tail := taps - 1
@@ -36,14 +61,11 @@ func (s shortConv) forward(x, conditioning *mlx.Array, b *batch.Batch, layerCach
 	}
 
 	inputs := []*mlx.Array{window, x, s.Weight}
-	if s.Dynamic != nil {
-		perToken := projectTarget(s.Dynamic, conditioning).AsType(mlx.DTypeFloat32).Reshape(rows, tokens, s.heads, taps)
+	if dynamic != nil {
+		perToken := dynamic.AsType(mlx.DTypeFloat32).Reshape(rows, tokens, s.heads, taps)
 		inputs = append(inputs, perToken)
 	}
-	if mlx.MetalIsAvailable() {
-		return compiledConvTaps(inputs...)[0]
-	}
-	return convTaps(inputs...)[0]
+	return inputs
 }
 
 // DepthwiseConvSiLU uses fixed taps and a SiLU output. Inkling can add per-token

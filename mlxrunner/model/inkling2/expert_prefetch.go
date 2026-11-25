@@ -383,7 +383,7 @@ func (p *prefetcher) routerScores(visit int) []*mlx.Array {
 			continue
 		}
 		layer := &m.Layers[m.plan[t].layer]
-		x := modelRMS(p.ffnInput, layer.FeedForwardNorm, m.config.NormEps).Reshape(-1, m.config.HiddenSize).AsType(mlx.DTypeFloat32)
+		x := modelRMS(p.ffnInput, layer.feedForwardNorm(), m.config.NormEps).Reshape(-1, m.config.HiddenSize).AsType(mlx.DTypeFloat32)
 		logits := mlx.Matmul(x, layer.FeedForward.Router.AsType(mlx.DTypeFloat32).Transpose(1, 0))
 		out[i] = mlx.Mean(routerSelection(logits, layer.FeedForward.Bias), 0, false)
 	}
