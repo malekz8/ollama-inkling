@@ -222,6 +222,9 @@ type BucketResult struct {
 	NLLExact  float64 `json:"nll_exact_mean"`
 	NLLDelta  float64 `json:"nll_delta_mean"`
 	PPLChange float64 `json:"ppl_change"`
+	// MsPerToken is the mean forward time of the bucket's scored positions
+	// (verify forwards split evenly over their rows).
+	MsPerToken float64 `json:"ms_per_token,omitempty"`
 }
 
 type bucketAcc struct {
@@ -232,12 +235,13 @@ type bucketAcc struct {
 	agree  []int
 	nll    []float64
 	delta  []float64
+	ms     []float64
 }
 
 func newBucketAcc(bounds []int) *bucketAcc {
 	k := len(bounds) + 1
 	return &bucketAcc{bounds: bounds, n: make([]int, k), scored: make([]int, k), kld: make([]float64, k),
-		agree: make([]int, k), nll: make([]float64, k), delta: make([]float64, k)}
+		agree: make([]int, k), nll: make([]float64, k), delta: make([]float64, k), ms: make([]float64, k)}
 }
 
 func (a *bucketAcc) index(pos int) int {
@@ -245,9 +249,10 @@ func (a *bucketAcc) index(pos int) int {
 	return i
 }
 
-func (a *bucketAcc) add(pos int, kld float64, agree bool, scored bool, nll, delta float64) {
+func (a *bucketAcc) add(pos int, kld float64, agree bool, scored bool, nll, delta, ms float64) {
 	i := a.index(pos)
 	a.n[i]++
+	a.ms[i] += ms
 	a.kld[i] += kld
 	if agree {
 		a.agree[i]++
@@ -266,7 +271,7 @@ func (a *bucketAcc) results() []BucketResult {
 			continue
 		}
 		b := BucketResult{From: 0, To: -1, Positions: a.n[i], KLDMean: a.kld[i] / float64(a.n[i]),
-			Top1Agree: float64(a.agree[i]) / float64(a.n[i])}
+			Top1Agree: float64(a.agree[i]) / float64(a.n[i]), MsPerToken: a.ms[i] / float64(a.n[i])}
 		if i > 0 {
 			b.From = a.bounds[i-1]
 		}

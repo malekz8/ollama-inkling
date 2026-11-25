@@ -174,6 +174,9 @@ func (m *targetModel) SetExpertPolicy(p ExpertPolicy) error {
 // next-token distribution under SSD expert cache policies with the exact
 // model's.
 type TeacherForced struct {
+	// stepMs is the forward time of the position being scored (per row).
+	stepMs float64
+
 	root    *model.Root
 	m       *targetModel
 	weights *mlx.Scope
@@ -695,6 +698,7 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 					lp := mlx.Sub(logits, logits.LogsumexpAxis(1, true))
 					mlx.Eval(lp)
 					elapsed += time.Since(start)
+					t.stepMs = float64(time.Since(start).Microseconds()) / 1e3 / float64(n)
 					kept := n
 					if f := firstRough(rough); f > 0 {
 						kept = f
@@ -726,6 +730,7 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 					lp := mlx.Sub(logits, logits.LogsumexpAxis(0, true))
 					mlx.Eval(lp)
 					elapsed += time.Since(start)
+					t.stepMs = float64(time.Since(start).Microseconds()) / 1e3
 					err = score(w, i, lp)
 				})
 			}
@@ -917,7 +922,7 @@ func (t *TeacherForced) runReference(o TeacherForcedOptions, h refHeader) (Polic
 			nll -= float64(rec.lpNext)
 			scored++
 		}
-		buckets.add(i, 0, true, rec.next >= 0, -float64(rec.lpNext), 0)
+		buckets.add(i, 0, true, rec.next >= 0, -float64(rec.lpNext), 0, t.stepMs)
 		tail += float64(rec.tail)
 		return writeRef(bw, rec)
 	})
@@ -1055,7 +1060,7 @@ func (t *TeacherForced) runPolicy(o TeacherForcedOptions, h refHeader, p ExpertP
 			nllDelta += delta
 			scored++
 		}
-		buckets.add(i, kld, same, qNext != nil, -float64(rec.lpNext), delta)
+		buckets.add(i, kld, same, qNext != nil, -float64(rec.lpNext), delta, t.stepMs)
 		tail += float64(rec.tail)
 		return nil
 	})

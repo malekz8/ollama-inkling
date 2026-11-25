@@ -134,3 +134,35 @@ greedy, reasoning_effort none, 640-token cap, scratch server at 2,000 MB, thresh
 - Code was dropped (user's call): with a 640-token cap, all 17 failed HumanEval answers were empty (still
   thinking at the cap), so the code numbers measured the cap, not the model.
 - A stronger test would need a cap of ~1,500 tokens and more problems; one problem here is 3.3 points.
+
+## Measurements before B1 / A1 (2026-11-25)
+
+**ms/token against context** (`runs/kld-ctx-scaling`, long_text, 64 scored positions per island, 1 GB budget because
+16K at 2 GB did not fit the RAM gate; the budget shifts the read wait, not the slope):
+
+| context | exact, bf16 | 0.08, bf16 | 0.08, tiered |
+|---|---|---|---|
+| ~1K | 222 | 162 | 160 |
+| ~4K | 197 | 130 | 133 |
+| ~8K | 248 | 178 | 185 |
+| ~16K | 250 | 193 | 214 |
+
+Decode grows ~+50-80 ms/token from 4K to 16K (the base-M5 attention fallback: fp32 history cast, dense mask,
+per-query SDPA loop). Tiered adds +7 ms at 8K and +21 ms (+11%) at 16K. Tiered vs bf16 KLD vs exact on this text:
+0.0070 vs 0.0071. Single points are noisy (~±15 ms) because the reads depend on the text.
+
+**Drafter** (`OLLAMA_INKLING_PROFILE=draft`, oq4e-mtp, 1.5 GB): 12.8-13.4 ms per proposal (7 rows), flush ~1 ms;
+~2.4 tokens per round and ~300 ms per round in all, so the drafter is ~4% of decode. Vocabulary trimming (FR-Spec)
+can save at most ~4%: low priority.
+
+**Loop attribution, thinking penalty** (`runs/loop-attrib`, 6 synthetic weight-space tasks with checkers, think on,
+seed 1, cap 6,000 tokens, 2 GB, oq4e without drafter, tiered KV):
+
+| penalty | pass | thinking+answer tokens | capped | mean repetition | tok/s |
+|---|---|---|---|---|---|
+| -2 (default) | 6/6 | 8,360 (362-2,231 per task) | 0 | 0.005 | ~7.5 |
+| -1 | 6/6 | 7,994 (284-2,447) | 0 | 0.003 | ~7.5 |
+
+No loops in either arm: these tasks are too easy to reproduce 8-17K-token loops, so the penalty is not ruled in or
+out for hard tasks. Harder synthetic tasks are needed (e.g. 4-bit parity with 3 layers, a sorting network as
+weights). Per-task differences (max: 1,944 vs 1,097 tokens) are within one-sample noise.
