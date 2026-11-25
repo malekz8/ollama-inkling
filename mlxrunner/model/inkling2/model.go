@@ -328,6 +328,10 @@ func (m *targetModel) Forward(b *batch.Batch, caches []cache.Layer) (hidden, aux
 		}
 	}
 	hidden = modelRMS(state.mix(m.OutputQuery, m.config.NormalizeResidualValues), m.OutputNorm, m.config.NormEps)
+	if splitProfiling {
+		splitMark(&splitTimes.Tail, hidden)
+		splitTimes.Forwards++
+	}
 	if tieredBefore >= 0 {
 		m.logKVTiers(caches, tieredBefore)
 	}
@@ -389,13 +393,16 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 		}
 		inputs[index] = modelRMS(input, l.AttentionNorm[index], cfg.NormEps)
 	}
+	splitMark(&splitTimes.Pre, inputs[:]...)
 	attention := l.Attention.forward(inputs[0], inputs[1], inputs[2], b, caches[0], caches[1], caches[2])
 	attention = l.AttentionOutput.forward(attention, nil, b, caches[3])
+	splitMark(&splitTimes.Attention, attention)
 	subtotal := state.afterAttention(attention, boundary)
 	ffnInput := subtotal.mix(l.FeedForwardQuery, cfg.NormalizeResidualValues)
 	if messages != nil {
 		ffnInput = l.MessageProjections[3].apply(ffnInput, selectMessage(messages, 3))
 	}
+	splitMark(&splitTimes.FFNInput, ffnInput, subtotal.partial)
 	if s := l.FeedForward.Slots; s != nil {
 		// The prefetch router look-ahead scores this input with the next
 		// visits' norms and routers.
@@ -404,6 +411,10 @@ func (l decoderLayer) forward(state residualStream, messages *mlx.Array, b *batc
 	ffn := l.FeedForward.forward(modelRMS(ffnInput, l.FeedForwardNorm, cfg.NormEps), pass)
 	ffn = l.FeedForwardOutput.forward(ffn, nil, b, caches[4])
 	subtotal.partial = mlx.Add(subtotal.partial.AsType(mlx.DTypeFloat32), ffn.AsType(mlx.DTypeFloat32)).AsType(state.partial.DType())
+	if splitProfiling {
+		splitMark(&splitTimes.MoE, subtotal.partial)
+		splitTimes.Visits++
+	}
 	return subtotal
 }
 

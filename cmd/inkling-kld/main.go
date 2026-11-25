@@ -347,6 +347,13 @@ func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.P
 		data, _ = json.Marshal(line)
 		fmt.Fprintf(os.Stderr, "%s prefetch %s kv %s: kld mean %.4g p95 %.4g, top-1 %.3f, dNLL %+.4f (ppl %+.2f%%), %.1f fetched/token, %.0f ms/token (read wait %.1f), %.1f prefetch reads, %.1f staged hits, %.1f wasted per token, KV %.1f MB\n",
 			r.Policy, r.Prefetch, r.KV, r.KLDMean, r.KLDP95, r.Top1Agree, r.NLLDelta, 100*r.PPLChange, r.Fetched, r.MsPerToken, r.ReadWaitMs, r.PrefetchReads, r.StagedHits+r.InflightHits+r.Takeovers, r.WastedReads, r.KVMB)
+		if sp := inkling2.SplitProfileTimes(); sp.Forwards > 0 {
+			per := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1e3 / float64(sp.Forwards) }
+			parts := per(sp.Pre) + per(sp.Attention) + per(sp.FFNInput) + r.SyncWaitMs + per(sp.MoE) + per(sp.Tail)
+			fmt.Fprintf(os.Stderr, "  split per token (%d forwards, %.1f visits each): pre-attention %.1f ms, attention %.1f, ffn input %.1f, router (sync) %.1f, moe %.1f, tail %.1f, head+rest %.1f, read wait %.1f, host %.1f\n",
+				sp.Forwards, float64(sp.Visits)/float64(sp.Forwards), per(sp.Pre), per(sp.Attention), per(sp.FFNInput), r.SyncWaitMs, per(sp.MoE), per(sp.Tail),
+				r.MsPerToken-parts-r.ReadWaitMs-r.HostMs-r.InstallMs, r.ReadWaitMs, r.HostMs)
+		}
 		fmt.Fprintf(os.Stderr, "  profile per token: %.1f routing syncs, GPU wait at syncs %.1f ms, host %.1f ms, installs %.1f ms, read wait %.1f ms, rest (graph build + final eval) %.1f ms\n",
 			r.SyncsPerToken, r.SyncWaitMs, r.HostMs, r.InstallMs, r.ReadWaitMs, r.MsPerToken-r.SyncWaitMs-r.HostMs-r.InstallMs-r.ReadWaitMs)
 		_, err := f.Write(append(data, '\n'))

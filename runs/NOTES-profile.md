@@ -45,3 +45,24 @@ exact reference.
 - At 3 passes LoopCD moves the distribution away from exact on purpose, so perplexity against exact cannot say if it
   helps; only the task-accuracy gate can. It costs nothing in reads (fetches/token unchanged); the ms/token spread is
   within noise plus a few elementwise ops.
+
+## GPU split per visit (`OLLAMA_INKLING_PROFILE=split`, `runs/kld-split`)
+
+Same run as above, with a GPU sync after every stage (about 5 extra per visit). Split total 203 ms/token vs 163
+unsplit, so each extra sync costs ~0.17 ms. The 48 routing syncs of a normal step therefore cost ~8 ms/token
+in fixed overhead.
+
+| stage (per token, 48 visits) | ms | per visit | minus ~0.17 ms sync |
+|---|---|---|---|
+| pre-attention (residual mix, loop gates, 3 norms) | 12.9 | 0.27 | ~0.10 |
+| attention + output conv (8-bit projections, ~19 MB/visit) | 29.9 | 0.62 | ~0.45 |
+| FFN input (mix + gate) | 10.6 | 0.22 | ~0.05 |
+| router (routing sync) | 12.9 | 0.27 | ~0.10 |
+| MoE combine + FFN conv + add (8 x ~4.5 MB NVFP4) | 37.6 | 0.78 | ~0.6 |
+| output mix/norm | 0.2 | | |
+| head + tool scoring + graph build | 17.2 | | |
+
+- No single hotspot: attention and the MoE each run ~2-3x their weight-streaming time (19 MB in ~0.45 ms, 36 MB in
+  ~0.6 ms vs ~0.16 and ~0.3 ms at ~120 GB/s). This is what batch-1 decode with many small kernels looks like.
+- Levers: fewer kernels per visit (compile/fuse the elementwise chains of the mixes, gates and epilogues), fewer
+  syncs (~0.17 ms each), and the head (8-bit, ~463 MB per token, ~4 ms at bandwidth).
