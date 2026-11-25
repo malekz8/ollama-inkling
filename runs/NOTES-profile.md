@@ -166,3 +166,24 @@ seed 1, cap 6,000 tokens, 2 GB, oq4e without drafter, tiered KV):
 No loops in either arm: these tasks are too easy to reproduce 8-17K-token loops, so the penalty is not ruled in or
 out for hard tasks. Harder synthetic tasks are needed (e.g. 4-bit parity with 3 layers, a sorting network as
 weights). Per-task differences (max: 1,944 vs 1,097 tokens) are within one-sample noise.
+
+## B1(a): fused relative attention on the base M5 (`13261e4`)
+
+MLX on the base M5 (applegpu_g17g) runs split (2-pass) vector SDPA in 32 blocks for grouped heads with >= 4,096
+visible keys and a one-pass kernel below. The fused path now matches that case, so global visits past 4K keys skip
+the fallback (FP32 history copy, dense bias, one SDPA per verify row). Same run as the context table above,
+reusing its reference (`runs/kld-ctx-scaling-b1`):
+
+| context | bf16 before -> after | tiered before -> after |
+|---|---|---|
+| ~1K | 162 -> 167 (path not active) | 160 -> 159 |
+| ~4K | 130 -> 136 (path not active) | 133 -> 131 |
+| ~8K | 178 -> 168 | 185 -> 172 |
+| ~16K | 193 -> 176 | 214 -> 187 |
+
+- **Bit-identical on real weights:** KLD, top-1 and NLL are equal to the last digit before and after, for bf16 and tiered.
+- Tiered overall 173 -> 162 ms/token; GPU wait at syncs 89.5 -> 80.0 ms. Microbenchmark at ~6K keys: 8 verify rows
+  2.75 -> 1.50 ms per call, single query unchanged.
+- Not covered yet: local visits (window 1,024: MLX uses its one-pass kernel there, still behind the FP32 copy) and
+  global visits under 4K keys. Matching those is near-exact, not bit-identical; a KLD-gated follow-up.
+- Not in the installed service until a reinstall (ask the user).
