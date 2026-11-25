@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -59,7 +60,7 @@ func TestThresholdConfig(t *testing.T) {
 		{"weight", "0.2", "2", thresholdPolicy{}, true},
 	} {
 		got, err := parseThresholdPolicy(tc.rule, tc.tau, tc.renorm)
-		if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
+		if (err != nil) != tc.bad || (!tc.bad && !reflect.DeepEqual(got, tc.want)) {
 			t.Errorf("%q %q %q: %+v %v", tc.rule, tc.tau, tc.renorm, got, err)
 		}
 	}
@@ -71,7 +72,7 @@ func TestThresholdConfig(t *testing.T) {
 	t.Setenv(envThreshold, "0.05")
 	t.Setenv(envRouteTrace, "/x/trace.bin")
 	cfg, enabled, err := loadExpertCacheConfig(nil)
-	if err != nil || !enabled || cfg.Mode != expertModeThreshold || cfg.Threshold != (thresholdPolicy{Rule: thresholdMass, Tau: 0.05}) || cfg.RouteTrace != "/x/trace.bin" {
+	if err != nil || !enabled || cfg.Mode != expertModeThreshold || !reflect.DeepEqual(cfg.Threshold, thresholdPolicy{Rule: thresholdMass, Tau: 0.05}) || cfg.RouteTrace != "/x/trace.bin" {
 		t.Fatalf("threshold env config: %+v %v %v", cfg, enabled, err)
 	}
 	for spec, want := range map[string]string{
@@ -504,4 +505,32 @@ func TestRouteTraceToolsReplay(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestVisitTaus(t *testing.T) {
+	v, err := parseVisitTaus("v6-8=0.12+v10=0.05")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := thresholdPolicy{Rule: thresholdWeight, Tau: 0.08, Visits: v}
+	for visit, want := range map[int]float64{0: 0.08, 6: 0.12, 8: 0.12, 9: 0.08, 10: 0.05, 47: 0.08} {
+		if got := p.at(visit).Tau; got != want {
+			t.Errorf("visit %d: tau %g, want %g", visit, got, want)
+		}
+	}
+	if s := p.String(); s != "weight:0.08+v6-8=0.12+v10=0.05" {
+		t.Errorf("String %q", s)
+	}
+	pol, err := ParseExpertPolicy("weight:0.08+v6-8=0.12+v10=0.05")
+	if err != nil || pol.String() != "threshold:weight:0.08+v6-8=0.12+v10=0.05" {
+		t.Fatalf("ParseExpertPolicy: %v, %v", pol, err)
+	}
+	for _, bad := range []string{"v3", "v5-2=0.1", "v1=-1", "va=0.1"} {
+		if _, err := parseVisitTaus(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if _, err := ParseExpertPolicy("exact+v1=0.1"); err == nil {
+		t.Error("per-visit taus accepted on exact")
+	}
 }

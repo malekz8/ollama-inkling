@@ -47,6 +47,72 @@ type thresholdPolicy struct {
 	// Renorm scales the kept weights of a token with dropped routes back to
 	// the token's full routing mass (as the fast mode's drop-renorm).
 	Renorm bool
+	// Visits overrides Tau per plan visit (NaN keeps Tau); nil is one tau
+	// for every visit. Written as +vA-B=tau options (parseVisitTaus).
+	Visits []float64
+}
+
+// at returns the policy of plan visit v.
+func (p thresholdPolicy) at(v int) thresholdPolicy {
+	if v >= 0 && v < len(p.Visits) && !math.IsNaN(p.Visits[v]) {
+		p.Tau = p.Visits[v]
+	}
+	return p
+}
+
+// parseVisitTaus reads per-visit taus such as "v6-17=0.12+v18=0.05" (or
+// without the v), each a visit or an inclusive range of plan visits.
+func parseVisitTaus(spec string) ([]float64, error) {
+	var out []float64
+	for _, item := range strings.FieldsFunc(spec, func(r rune) bool { return r == '+' || r == ';' || r == ' ' }) {
+		item = strings.TrimPrefix(item, "v")
+		rng, val, ok := strings.Cut(item, "=")
+		if !ok {
+			return nil, fmt.Errorf("visit tau %q: want A-B=tau", item)
+		}
+		tau, err := strconv.ParseFloat(val, 64)
+		if err != nil || math.IsNaN(tau) || tau < 0 {
+			return nil, fmt.Errorf("visit tau %q: want a number >= 0", item)
+		}
+		a, b, isRange := strings.Cut(rng, "-")
+		from, err := strconv.Atoi(a)
+		to := from
+		if err == nil && isRange {
+			to, err = strconv.Atoi(b)
+		}
+		if err != nil || from < 0 || to < from || to >= maxLayerCount {
+			return nil, fmt.Errorf("visit tau %q: want visits A-B with 0 <= A <= B < %d", item, maxLayerCount)
+		}
+		for len(out) <= to {
+			out = append(out, math.NaN())
+		}
+		for v := from; v <= to; v++ {
+			out[v] = tau
+		}
+	}
+	return out, nil
+}
+
+// visitTausString writes Visits back as +vA-B=tau runs.
+func visitTausString(visits []float64) string {
+	var b strings.Builder
+	for v := 0; v < len(visits); {
+		if math.IsNaN(visits[v]) {
+			v++
+			continue
+		}
+		end := v
+		for end+1 < len(visits) && visits[end+1] == visits[v] {
+			end++
+		}
+		b.WriteString("+v" + strconv.Itoa(v))
+		if end > v {
+			b.WriteString("-" + strconv.Itoa(end))
+		}
+		b.WriteString("=" + strconv.FormatFloat(visits[v], 'g', -1, 64))
+		v = end + 1
+	}
+	return b.String()
 }
 
 // defaultThresholdPolicy is a placeholder until the KLD sweep calibrates it.
@@ -59,7 +125,7 @@ func (p thresholdPolicy) String() string {
 	if p.Renorm {
 		s += ":renorm"
 	}
-	return s
+	return s + visitTausString(p.Visits)
 }
 
 func parseThresholdPolicy(rule, tau, renorm string) (thresholdPolicy, error) {
@@ -165,6 +231,7 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 	defer c.hostDone(c.syncDone(syncStart))
 	ids, w := idArray.Ints(), weightArray.Floats()
 	rows, k := flat.Dim(0), e.topK
+	policy := c.cfg.Threshold.at(c.visit)
 
 	keep := make([]bool, len(ids))
 	resident := make([]bool, len(ids))
@@ -192,7 +259,7 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 			norm[j] = float64(w[p]) / max(sum, 1e-30)
 			resident[p] = s.expertSlot[ids[p]] >= 0
 		}
-		c.cfg.Threshold.fetch(norm, resident[row*k:(row+1)*k], fetch)
+		policy.fetch(norm, resident[row*k:(row+1)*k], fetch)
 		for j := range k {
 			p := row*k + j
 			keep[p] = resident[p] || fetch[j]

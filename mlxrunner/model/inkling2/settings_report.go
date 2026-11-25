@@ -96,6 +96,11 @@ func Settings(params map[string]any) []api.InklingSetting {
 	expert(ex, envThreshold, strconv.FormatFloat(cfg.Threshold.Tau, 'g', -1, 64), strconv.FormatFloat(def.Threshold.Tau, 'g', -1, 64),
 		"read a missing expert at or above this routing weight (lower: more exact, slower)").Unused = notThreshold
 	expert(ex, envThresholdRenorm, onOff(cfg.Threshold.Renorm), onOff(def.Threshold.Renorm), "1 rescales the kept weights of a token with dropped experts").Unused = notThreshold
+	visits := strings.TrimPrefix(visitTausString(cfg.Threshold.Visits), "+")
+	if visits == "" {
+		visits = "none"
+	}
+	expert(ex, envThresholdVisits, visits, "none", "per-visit taus, e.g. v6-17=0.12+v18-23=0.05 (plan visits; others use the threshold)").Unused = notThreshold
 	draftTau, draftRough := "off", strconv.FormatFloat(defaultDraftRough, 'g', -1, 64)
 	if cfg.DraftRows.On {
 		draftTau = strconv.FormatFloat(cfg.DraftRows.Tau, 'g', -1, 64)

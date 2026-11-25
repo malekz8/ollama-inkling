@@ -61,8 +61,24 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 			draftTau = o[len("draft"):]
 		case strings.HasPrefix(o, "rough"):
 			rough = o[len("rough"):]
+		case strings.HasPrefix(o, "v") && strings.Contains(o, "="):
+			if p.mode != expertModeThreshold {
+				return p, fmt.Errorf("policy %q: per-visit taus (+vA-B=tau) need a threshold policy", spec)
+			}
+			v, err := parseVisitTaus(o)
+			if err != nil {
+				return p, fmt.Errorf("policy %q: %w", spec, err)
+			}
+			for len(p.threshold.Visits) < len(v) {
+				p.threshold.Visits = append(p.threshold.Visits, math.NaN())
+			}
+			for i, tau := range v {
+				if !math.IsNaN(tau) {
+					p.threshold.Visits[i] = tau
+				}
+			}
 		default:
-			return p, fmt.Errorf("policy %q: unknown option %q (want +blockK, +draftT, +roughM)", spec, o)
+			return p, fmt.Errorf("policy %q: unknown option %q (want +blockK, +draftT, +roughM, +vA-B=tau)", spec, o)
 		}
 	}
 	if (draftTau != "" || rough != "") && (p.block == 0 || p.mode != expertModeThreshold) {

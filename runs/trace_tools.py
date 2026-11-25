@@ -560,7 +560,18 @@ class Bank:
         if self.refill == "static":
             return
         victims = [s for s, e in enumerate(self.expert) if not self.pinned[s] and (e is None or e not in need)]
-        if self.refill == "lfu":
+        if self.refill == "opt":
+            # Belady: evict the expert needed furthest in the future (an upper
+            # bound for any eviction policy; needs self.future).
+            def next_use(sl):
+                e = self.expert[sl]
+                if e is None:
+                    return -1
+                ts = self.future.get(e, ())
+                i = bisect.bisect_right(ts, now)
+                return ts[i] if i < len(ts) else float("inf")
+            victims.sort(key=lambda sl: -next_use(sl) if next_use(sl) != -1 else float("-inf"))
+        elif self.refill == "lfu":
             victims.sort(key=lambda s: (self.expert[s] is not None, self.score(self.expert[s], now) if self.expert[s] is not None else -1, self.last[s]))
         else:
             victims.sort(key=lambda s: (self.expert[s] is not None, self.last[s]))
@@ -592,6 +603,16 @@ def simulate_one(tr, pol, refill, slots, orders, args):
         cur.append(r)
     if cur:
         groups.append(cur)
+    if refill == "opt":
+        future = [defaultdict(list) for _ in range(h["layers"])]
+        for t, g in enumerate(groups, start=1):
+            for r in g:
+                for e in r.ids:
+                    lst = future[g[0].layer][e]
+                    if not lst or lst[-1] != t:
+                        lst.append(t)
+        for l, bank in enumerate(banks):
+            bank.future = future[l]
     seen_tokens = set()
     now = 0
     for g in groups:
@@ -800,7 +821,7 @@ def main():
     ap.add_argument("--init", default="ids", help="simulate: resident order after pinned/warm: ids (the runner's default), mass (hot set by routing mass); comma list")
     ap.add_argument("--calib", nargs="*", help="simulate: traces to rank experts for --init mass (default: the replayed trace)")
     ap.add_argument("--policies", default="exact,drop,weight:0.02,weight:0.05,weight:0.1,mass:0.05,mass:0.1,mass:0.2,rank:1,rank:2,rank:4")
-    ap.add_argument("--refill", default="lru", help="simulate: lru (the runner), lfu (decayed counts), static (fetched experts are not kept); comma list")
+    ap.add_argument("--refill", default="lru", help="simulate: lru (the runner), lfu (decayed counts), opt (Belady upper bound), static (fetched experts are not kept); comma list")
     ap.add_argument("--lfu-decay", type=float, default=0.98, help="simulate: LFU decay per visit of the layer")
     ap.add_argument("--ms-base", type=float, default=52.0, help="simulate: ms per token with no reads and no syncs")
     ap.add_argument("--ms-sync", type=float, default=0.6, help="simulate: ms per synchronized visit")

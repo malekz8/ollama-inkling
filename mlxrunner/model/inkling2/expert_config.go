@@ -32,6 +32,7 @@ const (
 	envThresholdRule    = "OLLAMA_INKLING_THRESHOLD_RULE"
 	envThreshold        = "OLLAMA_INKLING_THRESHOLD"
 	envThresholdRenorm  = "OLLAMA_INKLING_THRESHOLD_RENORM"
+	envThresholdVisits  = "OLLAMA_INKLING_THRESHOLD_VISITS"
 	envRouteTrace       = "OLLAMA_INKLING_ROUTE_TRACE"
 	envPrefetch         = "OLLAMA_INKLING_PREFETCH"
 	envPrefetchN        = "OLLAMA_INKLING_PREFETCH_N"
@@ -257,6 +258,11 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 	}
 	if cfg.Threshold, err = parseThresholdPolicy(os.Getenv(envThresholdRule), os.Getenv(envThreshold), os.Getenv(envThresholdRenorm)); err != nil {
 		return cfg, false, err
+	}
+	if v := os.Getenv(envThresholdVisits); v != "" {
+		if cfg.Threshold.Visits, err = parseVisitTaus(v); err != nil {
+			return cfg, false, fmt.Errorf("%s: %w", envThresholdVisits, err)
+		}
 	}
 	cfg.RouteLog = os.Getenv(envRouteLog)
 	cfg.RouteTrace = os.Getenv(envRouteTrace)

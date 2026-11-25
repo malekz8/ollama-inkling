@@ -61,3 +61,28 @@ func TestDirectSlotsBitIdentical(t *testing.T) {
 		})
 	})
 }
+
+// Per-visit taus: a list equal to the global tau changes nothing; raising
+// the tau of some visits reads fewer experts.
+func TestVisitTausOnTinyModel(t *testing.T) {
+	dir := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			c := tinyOQConfig()
+			f := newCacheFixture(t, dir, c, 47)
+			base := thresholdConfig(f, 3, thresholdPolicy{Rule: thresholdWeight, Tau: 0.3})
+			plain := runPrefetch(t, f, withPrefetch(t, base, "off"), nil)
+			same := base
+			same.Threshold.Visits, _ = parseVisitTaus("v0-9=0.3")
+			if got := runPrefetch(t, f, withPrefetch(t, same, "off"), nil); !slices.Equal(got.logits, plain.logits) || got.stats.Loads != plain.stats.Loads {
+				t.Fatal("uniform per-visit taus differ from the global tau")
+			}
+			high := base
+			high.Threshold.Visits, _ = parseVisitTaus("v0-4=0.9")
+			got := runPrefetch(t, f, withPrefetch(t, high, "off"), nil)
+			if got.stats.Loads >= plain.stats.Loads || got.stats.Dropped <= plain.stats.Dropped {
+				t.Fatalf("raised taus: loads %d dropped %d vs %d and %d", got.stats.Loads, got.stats.Dropped, plain.stats.Loads, plain.stats.Dropped)
+			}
+		})
+	})
+}
