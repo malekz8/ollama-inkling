@@ -31,6 +31,8 @@ SANDBOX = """(version 1)
 
 
 def spread(items, n):
+    if n <= 0:
+        return []
     if n >= len(items):
         return list(items)
     step = len(items) / n
@@ -127,7 +129,7 @@ def main():
         print(f"{a.label} {tid}: {'PASS' if ok else 'fail'} ({ntok} tok, {secs:.0f} s)", flush=True)
     rows = [json.loads(l) for l in open(a.out)]
     for kind in ("code", "math"):
-        rs = [r for r in rows if r["kind"] == kind]
+        rs = [r for r in rows if r["kind"] == kind and (kind != "code" or a.n_code > 0)]
         if rs:
             print(f"{a.label} {kind}: {sum(r['ok'] for r in rs)}/{len(rs)}")
 

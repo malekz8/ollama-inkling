@@ -114,3 +114,23 @@ experts cost far more than light ones; a w^2 refit still under-predicts. So cand
 - `weight:0.08+v30-47=0.04` is the only policy inside the gate (ppl <= +0.5%), at ~11% more ms/token than today.
 - Raising the early visits costs more than the 1 GB sensitivity runs suggested; there is no free speed left in
   thresholds. The speed has to come from reads (more slots) and GPU time, not from dropping more.
+
+## LoopCD accuracy gate (math only, 2026-11-24 night, `runs/loopcd-gate/`)
+
+`runs/loopcd_gate.sh 2000 "<omega>"` with `GATE_ARGS="--n-code 0"`: 30 GSM8K test problems (a fixed spread),
+greedy, reasoning_effort none, 640-token cap, scratch server at 2,000 MB, threshold 0.08. Chrome was open
+(memory pressure warn); that affects tok/s only, not the answers.
+
+| omega | correct | tokens/answer | capped (640) | tok/s |
+|---|---|---|---|---|
+| 0 (today) | 27/30 | 289 | 2 | 6.7 |
+| 0.2 | 27/30 | 267 | 2 | 6.9 |
+| 0.3 | 27/30 | 317 | 4 | 6.8 |
+
+- Every per-problem difference between the settings is a capped answer (Inkling thinks even at effort none); the
+  only wrong final answer is gsm8k/835 (omega 0 and 0.2). LoopCD shows **no measurable gain**; it passes the
+  "within 1 point" gate trivially, but there is nothing to ship it for. Default stays omega 0. omega 0.3 makes
+  answers longer (317 vs 289 tokens), which costs time.
+- Code was dropped (user's call): with a 640-token cap, all 17 failed HumanEval answers were empty (still
+  thinking at the cap), so the code numbers measured the cap, not the model.
+- A stronger test would need a cap of ~1,500 tokens and more problems; one problem here is 3.3 points.
