@@ -49,6 +49,7 @@ def table(args):
     # Group records per (forward, seq, layer, pass): one visit of one forward.
     reads = defaultdict(lambda: defaultdict(float))
     dmass = defaultdict(lambda: defaultdict(float))
+    dsq = defaultdict(lambda: defaultdict(float))
     tokens = set()
     groups, cur, key = [], [], None
     for r in tr.records:
@@ -76,13 +77,15 @@ def table(args):
                         need.add(e)
                     else:
                         dmass[v][tau] += r.w[j]
+                        dsq[v][tau] += r.w[j] ** 2
             reads[v][tau] += len(need)
     n = max(1, len(tokens))
     out = {"tokens": n, "taus": TAUS, "visits": []}
     for v, (layer, pss) in enumerate(order):
         out["visits"].append({"visit": v, "layer": layer, "pass": pss,
                               "reads": [reads[v][t] / n for t in TAUS],
-                              "dropped_mass": [dmass[v][t] / n for t in TAUS]})
+                              "dropped_mass": [dmass[v][t] / n for t in TAUS],
+                              "dropped_sq": [dsq[v][t] / n for t in TAUS]})
     with open(args.out, "w") as f:
         json.dump(out, f, indent=1)
     at = TAUS.index(0.08)

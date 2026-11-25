@@ -91,3 +91,26 @@ in fixed overhead.
   (`{"base_tau": 0.08, "base_kld": 0.01717, "groups": [{"visits": [a, b], "kld_per_mass": s}, ...]}`, where
   s = (KLD_group - 0.01717) / (dropped mass at 0.16 - at 0.08 for the group's visits, from the table)), run
   `visit_tau_calib.py solve`, and validate the printed policy with one inkling-kld run.
+
+## Per-visit taus: results (2026-11-24 late)
+
+Group sensitivity at 1 GB (raise one group to 0.16, rest 0.08; base KLD 0.0172, 129.1 fetches/token):
+prelude +0.0053 KLD / -11.9 fetches, core pass 0 +0.0115 / -25.3, pass 1 +0.0112 / -20.1, pass 2 +0.0160 / -23.6,
+coda +0.0193 / -11.7. **The additive model failed:** the solver's policies were predicted at KLD 0.0100 / 0.0084
+and measured 0.0188 / 0.0168. Visits share each layer's slots (fetching more churns them), and heavy dropped
+experts cost far more than light ones; a w^2 refit still under-predicts. So candidates are tested directly.
+
+| budget | policy | KLD | ppl | fetches/t | ms/t |
+|---|---|---|---|---|---|
+| 1 GB | weight:0.08 | 0.0172 | +1.34% | 129.1 | 163 |
+| 1 GB | 0.08 + coda (42-47) exact | 0.0156 | +1.40% | 140.6 | 178 |
+| 1 GB | 0.08 + v30-47=0.04 | 0.0119 | **+0.39%** | 151.3 | 181 |
+| 2 GB | weight:0.08 | 0.0165 | +1.13% | 78.6 | 132 |
+| 2 GB | **0.08 + v30-47=0.04** | 0.0138 | **+0.42%** | 94.0 | 147 |
+| 2 GB | 0.12 + v30-47=0.04 | 0.0199 | +1.40% | 73.1 | 126 |
+| 2 GB | 0.16 + v30-41=0.06 + v42-47=0.02 | 0.0313 | +3.15% | 62.2 | 120 |
+
+- Today's default (uniform 0.08) is **outside the gate** at 1 and 2 GB (it was +0.88% at 2,750 MB).
+- `weight:0.08+v30-47=0.04` is the only policy inside the gate (ppl <= +0.5%), at ~11% more ms/token than today.
+- Raising the early visits costs more than the 1 GB sensitivity runs suggested; there is no free speed left in
+  thresholds. The speed has to come from reads (more slots) and GPU time, not from dropping more.

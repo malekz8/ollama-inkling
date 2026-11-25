@@ -1,10 +1,10 @@
 #!/bin/zsh
 # LoopCD accuracy gate: one scratch server per omega (the setting is fixed per
 # model load), the same task subset for each, then stop the server.
-#   runs/loopcd_gate.sh <budget_mb> "<omega> ..."     e.g. runs/loopcd_gate.sh 1000 "0 0.2 0.3"
+#   runs/loopcd_gate.sh <budget_mb> "<omega> ..."     e.g. runs/loopcd_gate.sh 2000 "0 0.2 0.3"
 set -u
 cd "$(dirname "$0")/.."
-budget=${1:-1000}
+budget=${1:-2000}
 omegas=${2:-"0 0.2 0.3"}
 port=11502
 mkdir -p runs/loopcd-gate
