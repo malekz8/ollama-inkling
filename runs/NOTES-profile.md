@@ -66,3 +66,28 @@ in fixed overhead.
   ~0.6 ms vs ~0.16 and ~0.3 ms at ~120 GB/s). This is what batch-1 decode with many small kernels looks like.
 - Levers: fewer kernels per visit (compile/fuse the elementwise chains of the mixes, gates and epilogues), fewer
   syncs (~0.17 ms each), and the head (8-bit, ~463 MB per token, ~4 ms at bandwidth).
+
+## Read side (2026-11-24 evening)
+
+- **8 readers instead of 4:** 178 ms/token vs 163 (read wait 84 vs 79; the run also wrote a route trace). No
+  gain, so the default stays 4.
+- **Eviction ceiling:** `trace_tools.py simulate --refill opt` (Belady, perfect future knowledge) at 9 slots per
+  layer reaches hit rate 0.546 vs LRU 0.496, i.e. only 10% fewer fetches. Eviction policy is not worth building.
+- **Slots are the lever:** 9 -> 13 -> 18 slots per layer: 193 -> 160 -> 128 fetches/token (old oQ2.5e trace).
+- **Next lossless lever (not built):** the 8-bit token embedding table (~460 MB of the 1.82 GB resident
+  non-expert weights) is read one row per token. Reading rows from the blob (as the expert banks are) frees that
+  RAM for ~100 more slots at the same footprint, bit-identical.
+- **Loop-pass reuse:** 59% of a core layer's experts in pass p+1 were chosen in pass p for the same token (64% of
+  the mass). LRU with ~9 slots per layer already keeps most of them.
+
+## Per-visit taus (`6b95d84`)
+
+- `runs/trace-oq4e-1g.bin`: oQ4e route trace at 1000 MB, threshold 0.08, eval_text.
+- `runs/visit-tau-table.json` (`visit_tau_calib.py table`): reads and dropped mass per visit and tau. It sums to
+  129.1 reads/token at 0.08, the real run's number. Core visits fall from ~2.3 to ~0.3 reads going 0.08 -> 0.16;
+  prelude and coda visits only from ~3.3 to ~1.4.
+- **Not done:** the group sensitivity runs (`runs/visit_tau_sens.sh 1000 0.16 0.08`, 5 policies, ~25 min) were
+  stopped before the first finished. Then write `runs/visit-tau-sens.json`
+  (`{"base_tau": 0.08, "base_kld": 0.01717, "groups": [{"visits": [a, b], "kld_per_mass": s}, ...]}`, where
+  s = (KLD_group - 0.01717) / (dropped mass at 0.16 - at 0.08 for the group's visits, from the table)), run
+  `visit_tau_calib.py solve`, and validate the printed policy with one inkling-kld run.
