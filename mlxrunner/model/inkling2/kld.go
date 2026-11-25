@@ -291,6 +291,9 @@ func (t *TeacherForced) Close() {
 	t.closed = true
 	if t.m.experts != nil {
 		t.m.experts.Close()
+		if t.m.ssdEmbed != nil {
+			t.m.ssdEmbed.Close()
+		}
 	}
 	if t.weights != nil {
 		t.weights.Close()

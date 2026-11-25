@@ -15,7 +15,7 @@ var allSettingEnvs = []string{
 	envDraftTau, envDraftRough,
 	envPrefetch, envPrefetchN, envPrefetchDepth, envPrefetchMB, envPrefetchCooc,
 	envKV, envKVRecent, envKVQ8, envKVQ4, envKVFloor, envKVBlock, envKVGroup, envKVPin, envKVPinMax,
-	envThinkBias, envThinkMarkers, envLoopPasses, envLoopCD, envDirectSlots, envThresholdVisits, envMLXCacheMB, envPrefillScratch,
+	envThinkBias, envThinkMarkers, envLoopPasses, envLoopCD, envDirectSlots, envThresholdVisits, envEmbed, envMLXCacheMB, envPrefillScratch,
 	envRouteLog, envRouteLogEvery, envRouteTrace, envExpertEvents, envMemLog,
 }
 

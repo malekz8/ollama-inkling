@@ -24,10 +24,16 @@ func TestResidentBytesCountsBudgetNotBanks(t *testing.T) {
 		t.Fatal("estimate without an expert budget (cache off)")
 	}
 	t.Setenv(envExpertBudget, "2750")
+	t.Setenv(envEmbed, "ram")
 	got, ok := ResidentBytes(m)
 	want := int64(3000) + 2750e6 + 128e6 + 512<<20
 	if !ok || got != want {
 		t.Fatalf("ResidentBytes = %d, %v; want %d", got, ok, want)
+	}
+	// With the embedding on the SSD (the default) its table is not resident.
+	t.Setenv(envEmbed, "")
+	if got, ok := ResidentBytes(m); !ok || got != want-2000 {
+		t.Fatalf("ResidentBytes with the SSD embedding = %d, %v; want %d", got, ok, want-2000)
 	}
 	plain := &manifest.Manifest{Layers: []manifest.Layer{tensor("model.embed_tokens.weight", 5)}}
 	if _, ok := ResidentBytes(plain); ok {

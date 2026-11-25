@@ -204,6 +204,16 @@ func Settings(params map[string]any) []api.InklingSetting {
 		ds = "off"
 	}
 	expert(ex, envDirectSlots, ds, "on", "write read experts straight into the slot banks (same bytes, fewer copies)").Unused = noCache
+	emb, embErr := embedFromSSD()
+	embVal := "ssd"
+	if !emb {
+		embVal = "ram"
+	}
+	es := expert(ex, envEmbed, embVal, "ssd", "token embedding rows read from the blob (ssd, frees ~460 MB for expert slots) or the table in RAM")
+	es.Unused = noCache
+	if embErr != nil {
+		es.Value, es.Error = os.Getenv(envEmbed), embErr.Error()
+	}
 
 	// --- thinking -----------------------------------------------------------
 	const th = "thinking"

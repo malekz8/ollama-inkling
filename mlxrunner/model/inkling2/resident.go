@@ -28,9 +28,16 @@ func ResidentBytes(m *manifest.Manifest) (int64, bool) {
 	if err != nil || !enabled {
 		return 0, false
 	}
+	ssdEmbed, _ := embedFromSSD()
+	embed := map[string]bool{}
+	if ssdEmbed {
+		for _, n := range embedTensorNames() {
+			embed[n] = true
+		}
+	}
 	var resident int64
 	for _, layer := range layers {
-		if strings.HasPrefix(layer.Name, oqVisionPrefix) || isOQExpertTensor(layer.Name) {
+		if strings.HasPrefix(layer.Name, oqVisionPrefix) || isOQExpertTensor(layer.Name) || embed[layer.Name] {
 			continue
 		}
 		resident += layer.Size

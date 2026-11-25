@@ -35,6 +35,9 @@ type targetModel struct {
 	// experts is the SSD expert cache of an oQ checkpoint, nil when every
 	// expert loads into RAM.
 	experts *expertCache
+	// ssdEmbed reads the token embedding's rows from its blob
+	// (embed_store.go); nil when the table is resident.
+	ssdEmbed *ssdEmbedding
 	// kvTiers, when set, makes the global layers' caches age-tiered
 	// (kv_tiers.go); nil keeps bf16 KVCache.
 	kvTiers *cache.TierConfig
@@ -203,7 +206,26 @@ func (m *targetModel) openExpertCache(mf *manifest.Manifest) error {
 		}
 		blobs[layer.Name] = path
 	}
-	return m.enableExpertCache(cfg, blobs)
+	if err := m.enableExpertCache(cfg, blobs); err != nil {
+		return err
+	}
+	ssd, err := embedFromSSD()
+	if err != nil || !ssd {
+		return err
+	}
+	return m.enableSSDEmbedding(blobs)
+}
+
+// enableSSDEmbedding leaves the oQ embedding table in its blob; LoadWeights
+// then uses the row reader instead of loading the table.
+func (m *targetModel) enableSSDEmbedding(blobs map[string]string) error {
+	e, err := openSSDEmbedding(m.config, blobs)
+	if err != nil {
+		return err
+	}
+	m.ssdEmbed = e
+	m.skipped = append(m.skipped, embedTensorNames()...)
+	return nil
 }
 
 // enableExpertCache opens the expert banks named in blobs (tensor name to

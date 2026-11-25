@@ -55,7 +55,10 @@ func (m *targetModel) loadOQWeights(tensors map[string]*mlx.Array) error {
 	}
 	r := weightReader{tensors: tensors, skipExperts: m.experts != nil, nvfp4WeightOnly: weightOnly}
 	c := m.config
-	embedding := r.oqMatrix(oqPrefix+"embed", c.HiddenSize, c.VocabSize)
+	var embedding oqMatrix
+	if m.ssdEmbed == nil {
+		embedding = r.oqMatrix(oqPrefix+"embed", c.HiddenSize, c.VocabSize)
+	}
 	head := r.oqMatrix("lm_head", c.HiddenSize, c.VocabSize)
 	m.EmbedNorm = r.tensor(oqPrefix+"embed_norm.weight", c.HiddenSize)
 	m.OutputNorm = r.tensor(oqPrefix+"norm.weight", c.HiddenSize)
@@ -63,7 +66,9 @@ func (m *targetModel) loadOQWeights(tensors map[string]*mlx.Array) error {
 	if r.err != nil {
 		return r.err
 	}
-	if embedding.bits == 0 {
+	if m.ssdEmbed != nil {
+		m.Embed = m.ssdEmbed
+	} else if embedding.bits == 0 {
 		m.Embed = nn.NewEmbedding(embedding.weight)
 	} else {
 		m.Embed = &nn.QuantizedEmbedding{
