@@ -10,7 +10,7 @@ pols=""
 for g in $groups; do pols+="weight:${base}+v${g}=${hi},"; done
 pols=${pols%,}
 mkdir -p runs/kld-visit-sens
-./runs/inkling-kld -model inkling2-mini:oq4e -text runs/eval_text.txt -budget-mb $budget -chunk-scratch-mb 256 \
+./runs/inkling-kld -model inkling2-mini:oq4e -text runs/eval_text.txt -budget-mb $budget -chunk-scratch-mb ${CHUNK_MB:-256} \
   -margin-gb ${MARGIN_GB:-2.0} -policies "$pols" -ref runs/kld-oq4e/ref.bin -out runs/kld-visit-sens > runs/kld-visit-sens/run.log 2>&1
 echo "exit $?"
 grep -E "kld mean|refused|rror" runs/kld-visit-sens/run.log
