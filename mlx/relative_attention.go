@@ -15,8 +15,37 @@ var relativeAttentionParts = sync.OnceValue(func() int {
 	return relativeAttentionSplitParts(kernelDevice())
 })
 
+// relativeAttentionMinKeys is the shortest visible history the fused path
+// takes: where MLX itself moves single-query attention to its split kernel.
+var relativeAttentionMinKeys = sync.OnceValue(func() int {
+	return relativeAttentionSplitMinKeys(kernelDevice())
+})
+
+// relativeAttentionGroupedOnly reports a device where MLX splits only grouped
+// (GQA) attention, so ungrouped heads keep its one-pass kernel.
+var relativeAttentionGroupedOnly = sync.OnceValue(func() bool {
+	return isBaseM5(kernelDevice())
+})
+
+// isBaseM5 is the base M5 GPU (MLX architecture class "g"). MLX runs its
+// split vector attention there only for grouped heads with 4,096 or more
+// visible keys, in 32 blocks for a single query with fewer than 4 query heads
+// per KV head; the fused path matches exactly that case.
+func isBaseM5(name, arch string) bool {
+	return name == "Apple M5" && arch == "applegpu_g17g"
+}
+
+func relativeAttentionSplitMinKeys(name, arch string) int {
+	if isBaseM5(name, arch) {
+		return 4096
+	}
+	return 1024
+}
+
 func relativeAttentionSplitParts(name, arch string) int {
 	switch {
+	case isBaseM5(name, arch):
+		return 32
 	case name == "Apple M2 Ultra" && arch == "applegpu_g14d",
 		name == "Apple M3 Ultra" && arch == "applegpu_g15d",
 		name == "Apple M5 Ultra" && arch == "applegpu_g17d":
@@ -64,7 +93,8 @@ func RelativePositionAttention(q, k, v, table, sink *Array, window int, scale fl
 		return relativeAttentionPrefill(q, k, v, table, sink, window, scale)
 	}
 	// Match single-query native SDPA on long visible histories.
-	if keys-queries+1 < 1024 || (window > 0 && window < 1024) {
+	minKeys := relativeAttentionMinKeys()
+	if keys-queries+1 < minKeys || (window > 0 && window < minKeys) {
 		return nil
 	}
 	parts := relativeAttentionParts()
@@ -72,6 +102,14 @@ func RelativePositionAttention(q, k, v, table, sink *Array, window int, scale fl
 		return nil
 	}
 	sharing := heads / kvHeads
+	if sharing == 1 && relativeAttentionGroupedOnly() {
+		return nil
+	}
+	// MLX's base-device block count grows to 64 at 4 or more query heads per
+	// KV head (with one query per call, as the model's fallback runs it).
+	if parts == 32 && sharing >= 4 {
+		return nil
+	}
 	maxVisible := keys
 	if window > 0 {
 		maxVisible = min(keys, window)

@@ -23,12 +23,17 @@ func TestRelativeAttentionMetalDevices(t *testing.T) {
 		{"Apple M5 Max", "applegpu_g17s", 64, true},
 		{"Apple M5 Ultra", "applegpu_g17d", 128, true},
 		{"Apple M5 Ultra", "applegpu_g15d", 0, false},
+		{"Apple M5", "applegpu_g17g", 32, false},
+		{"Apple M5", "applegpu_g17s", 0, false},
 		{"Apple M1 Ultra", "applegpu_g13d", 0, false},
 		{"Apple M3 Max", "applegpu_g15s", 0, false},
 		{"Apple M5 Max", "unqualified_arch_s", 0, false},
 	} {
 		if got := relativeAttentionSplitParts(tc.name, tc.arch); got != tc.parts {
 			t.Errorf("%s/%s: split parts %d, want %d", tc.name, tc.arch, got, tc.parts)
+		}
+		if want := map[bool]int{true: 4096, false: 1024}[tc.name == "Apple M5" && tc.arch == "applegpu_g17g"]; relativeAttentionSplitMinKeys(tc.name, tc.arch) != want {
+			t.Errorf("%s/%s: split threshold %d, want %d", tc.name, tc.arch, relativeAttentionSplitMinKeys(tc.name, tc.arch), want)
 		}
 		if got := supportsRelativeAttentionPrefill(tc.name, tc.arch); got != tc.prefill {
 			t.Errorf("%s/%s: tiled prefill %t, want %t", tc.name, tc.arch, got, tc.prefill)
@@ -58,9 +63,10 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 			t.Skip("requires a qualified relative-attention device")
 		}
 		scale := float32(1 / math.Sqrt(128))
+		minKeys := relativeAttentionMinKeys()
 		for _, width := range []int{1, 8} {
-			q, k, v, table, sink := relativeAttentionInputs(width, 1041, 24, 8, 128, 1024)
-			for _, window := range []int{0, 1024} {
+			q, k, v, table, sink := relativeAttentionInputs(width, minKeys+17, 24, 8, 128, 1024)
+			for _, window := range []int{0, minKeys} {
 				got := RelativePositionAttention(q, k, v, table, sink, window, scale)
 				if got == nil {
 					t.Fatal("eligible route declined")
@@ -85,7 +91,7 @@ func TestRelativeAttentionOrderedViews(t *testing.T) {
 			if RelativePositionAttention(q, k, v, table, sink, 32, scale) != nil {
 				t.Fatal("unexpected dispatch with short local window")
 			}
-			short := func(x *Array) *Array { return x.Slice(Slice(), Slice(), Slice(0, 1023), Slice()) }
+			short := func(x *Array) *Array { return x.Slice(Slice(), Slice(), Slice(0, minKeys-1), Slice()) }
 			if RelativePositionAttention(q, short(k), short(v), table, sink, 0, scale) != nil {
 				t.Fatal("unexpected dispatch under split threshold")
 			}
@@ -111,19 +117,32 @@ func TestRelativeAttentionHeadGroups(t *testing.T) {
 		if relativeAttentionParts() == 0 {
 			t.Skip("requires a qualified GPU")
 		}
+		shift := relativeAttentionMinKeys() - 1024
 		for _, tc := range []struct{ queries, heads, kvHeads, distances, window int }{
 			{1, 4, 4, 1, 0},
 			{3, 8, 2, 73, 1061},
 			{8, 6, 2, 1600, 1200},
+			{2, 24, 8, 1024, 0},
 		} {
 			Scoped(func() {
-				q, k, v, table, sink := relativeAttentionInputs(tc.queries, 1243, tc.heads, tc.kvHeads, 128, tc.distances)
+				window := tc.window
+				if window > 0 {
+					window += shift
+				}
+				q, k, v, table, sink := relativeAttentionInputs(tc.queries, 1243+shift, tc.heads, tc.kvHeads, 128, tc.distances)
 				scale := float32(1 / math.Sqrt(128))
-				got := RelativePositionAttention(q, k, v, table, sink, tc.window, scale)
+				got := RelativePositionAttention(q, k, v, table, sink, window, scale)
+				sharing := tc.heads / tc.kvHeads
+				if relativeAttentionParts() == 32 && (sharing == 1 || sharing >= 4) {
+					if got != nil {
+						t.Fatalf("heads %d/%d: base M5 must keep MLX's one-pass or 64-block kernel", tc.heads, tc.kvHeads)
+					}
+					return
+				}
 				if got == nil {
 					t.Fatal("eligible head group declined")
 				}
-				want := stockRelativeAttention(q, k, v, table, sink, tc.window, scale)
+				want := stockRelativeAttention(q, k, v, table, sink, window, scale)
 				same := got.View(DTypeUint16).Equal(want.View(DTypeUint16)).AsType(DTypeInt32).Reshape(-1).SumAxis(0, false).Int()
 				if int(same) != got.Size() {
 					t.Fatalf("heads %d/%d, queries %d, distances %d, window %d: %d differing BF16 elements", tc.heads, tc.kvHeads, tc.queries, tc.distances, tc.window, got.Size()-int(same))
@@ -221,7 +240,7 @@ func benchmarkRelativeAttention(b *testing.B, attend func(q, k, v, table, sink *
 			name         string
 			keys, window int
 		}{
-			{"local", 1024 + width - 1, 1024}, {"global", 3484, 0},
+			{"local", relativeAttentionMinKeys() + width - 1, relativeAttentionMinKeys()}, {"global", max(3484, relativeAttentionMinKeys()+2460), 0},
 		} {
 			b.Run(fmt.Sprintf("%s/width%d", tc.name, width), func(b *testing.B) {
 				err := thread.Do(b.Context(), func() error {
