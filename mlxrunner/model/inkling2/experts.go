@@ -140,12 +140,9 @@ func routerSelectionGraph(logits, bias *mlx.Array) *mlx.Array {
 func routeFromSelection(selection, logits *mlx.Array, topK int, scale float32) (indices, weights *mlx.Array) {
 	indices = mlx.Argpartition(mlx.Neg(selection), topK-1, -1).Slice(mlx.Slice(), mlx.Slice(0, topK))
 	chosen := logits.TakeAlongAxis(indices, -1)
-	var logWeights *mlx.Array
-	if fuseKernels && chosen.DType() == mlx.DTypeFloat32 && mlx.MetalIsAvailable() {
-		logWeights = compiledLogSigmoid(chosen)[0]
-	} else {
-		logWeights = mlx.Neg(mlx.Softplus(mlx.Neg(chosen)))
-	}
+	// Not fused: compiled into one kernel, the negation and logaddexp round
+	// differently (1 ulp on up to ~40% of values, fuse_test.go).
+	logWeights := mlx.Neg(mlx.Softplus(mlx.Neg(chosen)))
 	return indices, mlx.MulScalar(mlx.SoftmaxAxis(logWeights, -1, true), scale)
 }
 

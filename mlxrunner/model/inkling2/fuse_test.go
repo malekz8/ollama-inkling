@@ -116,7 +116,7 @@ func TestFuseSlotBankEpiloguesBitIdentical(t *testing.T) {
 				GateUp: bank(2*width, hidden), Down: bank(hidden, width),
 				topK: topK, routeScale: 2, gateCap: 4, upCap: 25, Slots: &expertSlots{},
 			}
-			for _, rows := range []int{1, 4} {
+			for _, rows := range []int{1, 4, 8} {
 				flat := g.normal(mlx.DTypeBFloat16, 1, 0, rows, hidden)
 				ids := make([]uint32, rows*topK)
 				for i := range ids {
@@ -132,6 +132,22 @@ func TestFuseSlotBankEpiloguesBitIdentical(t *testing.T) {
 				}
 				if maxAbs(on) == 0 {
 					t.Fatalf("%d rows: combine is all zeros", rows)
+				}
+				// The FP32 down projection before the BF16 sum, which could hide
+				// a 1-ulp difference, and the gate/up rows that feed it.
+				var gateOff, gateOn, downOff, downOn []float32
+				withFuse(false, func() {
+					weighted := e.gateUpInput(flat, indices, nil, weights, false)
+					gateOff = weighted.AsType(mlx.DTypeFloat32).Floats()
+					downOff = e.downProject(weighted, indices, false).Floats()
+				})
+				withFuse(true, func() {
+					weighted := e.gateUpInput(flat, indices, nil, weights, false)
+					gateOn = weighted.AsType(mlx.DTypeFloat32).Floats()
+					downOn = e.downProject(weighted, indices, false).Floats()
+				})
+				if !slices.Equal(gateOn, gateOff) || !slices.Equal(downOn, downOff) {
+					t.Fatalf("%d rows: fused gate/up (max |diff| %g) or down projection (max |diff| %g) differs", rows, maxAbsDiff(gateOn, gateOff), maxAbsDiff(downOn, downOff))
 				}
 			}
 		})
@@ -149,4 +165,49 @@ func TestFuseFromEnv(t *testing.T) {
 	if _, err := fuseFromEnv(); err == nil {
 		t.Errorf("%s=maybe: no error", envFuse)
 	}
+}
+
+// Each fused elementwise kernel against its unfused graph on many values at
+// the real widths. Logits-level tests miss 1-ulp differences that the BF16
+// roundings absorb, but such a difference can flip a near-tie routing choice
+// on real weights (a fused log-sigmoid did, and is not fused).
+func TestFuseElementwiseBitIdenticalLargeInputs(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			requireMetalCompile(t)
+			g := tensorGen{rand.New(rand.NewPCG(1, 2))}
+			same := func(name string, got, want *mlx.Array) {
+				t.Helper()
+				x, y := got.AsType(mlx.DTypeFloat32).Floats(), want.AsType(mlx.DTypeFloat32).Floats()
+				n := 0
+				for i := range x {
+					if x[i] != y[i] {
+						n++
+					}
+				}
+				if n != 0 {
+					t.Errorf("%s: %d of %d values differ (max |diff| %g)", name, n, len(x), maxAbsDiff(x, y))
+				}
+			}
+			for _, s := range []float32{0.5, 3, 12} {
+				logits := g.normal(mlx.DTypeFloat32, s, 0, 64, 128)
+				bias := g.normal(mlx.DTypeFloat32, 0.02, 0, 128)
+				same("router selection", compiledSelection(logits, bias)[0], routerSelectionGraph(logits, bias))
+				vocab := g.normal(mlx.DTypeFloat32, 10*s, 0, 4, 200058)
+				same("softcap", compiledSoftcap(30)(vocab)[0], softcap(vocab, 30))
+				gate, up := g.normal(mlx.DTypeBFloat16, s, 0, 8, 8, 1, 1152), g.normal(mlx.DTypeBFloat16, s, 0, 8, 8, 1, 1152)
+				scores := g.normal(mlx.DTypeFloat32, 0.1, 0.2, 8, 8)
+				same("swiglu", compiledSwiGLU(4, 25, mlx.DTypeBFloat16)(gate, up, scores)[0],
+					weightedSwiGLU(gate.AsType(mlx.DTypeFloat32), up.AsType(mlx.DTypeFloat32), scores, 4, 25, mlx.DTypeBFloat16))
+				x := g.normal(mlx.DTypeBFloat16, s, 0, 8, 1, 2304)
+				window := g.normal(mlx.DTypeBFloat16, s, 0, 8, 4, 2304)
+				taps := g.normal(mlx.DTypeBFloat16, 0.3, 0, 4, 2304)
+				residual := g.normal(mlx.DTypeFloat32, 3*s, 0, 8, 1, 2304)
+				conv := compiledConvTaps(window, x, taps)[0].AsType(mlx.DTypeFloat32)
+				same("conv + FP32 add", compiledConvAddF32(window, x, taps, residual)[0], mlx.Add(residual, conv))
+				rb := residual.AsType(mlx.DTypeBFloat16)
+				same("conv + BF16 add", compiledConvAddBF16(window, x, taps, rb)[0], mlx.Add(rb.AsType(mlx.DTypeFloat32), conv).AsType(mlx.DTypeBFloat16))
+			}
+		})
+	})
 }

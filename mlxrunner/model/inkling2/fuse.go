@@ -13,8 +13,8 @@ import (
 // runs the same operations, dtypes and rounding points in fewer kernels:
 //
 //   - the elementwise chains after the expert gathers (NVFP4 outer scale,
-//     BF16 rounding, softcapped SwiGLU, routing weight) and of the router
-//     (selection score, log-sigmoid weights) are compiled into one kernel each;
+//     BF16 rounding, softcapped SwiGLU, routing weight) and the router's
+//     selection score are compiled into one kernel each;
 //   - the residual adds after attention and after the experts are compiled
 //     into the short convolutions that produce them;
 //   - the vocabulary softcap is one kernel;
@@ -22,7 +22,9 @@ import (
 //     at load, one input norm when the three attention inputs are the same
 //     array, and one padded row tile per projection input.
 //
-// Every change is bit-identical (fuse_test.go and real-weight KLD runs).
+// Every change is bit-identical (fuse_test.go and real-weight KLD runs). The
+// router's log-sigmoid weights are left unfused: compiled into one kernel,
+// -logaddexp(-x, 0) rounds differently from the separate kernels.
 const envFuse = "OLLAMA_INKLING_FUSE"
 
 // fuseKernels is read once per process; tests switch it to compare graphs.
@@ -158,12 +160,6 @@ func compiledSwiGLU(gateCap, upCap float32, dtype mlx.DType) mlx.CompileFunc {
 
 var compiledSelection = mlx.Compile("InklingRouterSelection", func(inputs ...*mlx.Array) []*mlx.Array {
 	return []*mlx.Array{routerSelectionGraph(inputs[0], inputs[1])}
-}, mlx.Shapeless())
-
-// log(sigmoid(x)) as routeFromSelection writes it, -softplus(-x), with the
-// softplus zero as a scalar instead of a full array of zeros. FP32 only.
-var compiledLogSigmoid = mlx.Compile("InklingRouterLogSigmoid", func(inputs ...*mlx.Array) []*mlx.Array {
-	return []*mlx.Array{mlx.Neg(mlx.Logaddexp(mlx.Neg(inputs[0]), mlx.FromValue(float32(0))))}
 }, mlx.Shapeless())
 
 // --- vocabulary softcap -------------------------------------------------------
