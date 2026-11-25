@@ -130,6 +130,8 @@ func (d *dflashDraftSession) flush() {
 		return
 	}
 	offset := d.ctxOffset
+	start := draftProfileStart()
+	defer draftProfileDone(&draftTimes.flush, start, 0)
 	// Evaluating the cache state forces the writes: a session that never
 	// drafts would otherwise leave the flush chain unevaluated, holding
 	// every feature until close.
@@ -166,6 +168,7 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 		rows = blockSize - 1
 	}
 	var candidates *draftCandidates
+	start := draftProfileStart()
 	mlx.ScopedArrays(func() []*mlx.Array {
 		masks := make([]int32, rows)
 		for i := range masks {
@@ -187,8 +190,12 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 			Layout:       d.layout,
 		}, cache.Layers(spec.targets), cache.Layers(spec.draftKV))
 		candidates = d.selectBlock(hidden, current, rows, n)
+		if draftProfiling {
+			mlx.Eval(candidates.Arrays()...)
+		}
 		return candidates.Arrays()
 	})
+	draftProfileDone(&draftTimes.propose, start, rows)
 	return candidates
 }
 
