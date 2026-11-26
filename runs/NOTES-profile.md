@@ -187,3 +187,57 @@ reusing its reference (`runs/kld-ctx-scaling-b1`):
 - Not covered yet: local visits (window 1,024: MLX uses its one-pass kernel there, still behind the FP32 copy) and
   global visits under 4K keys. Matching those is near-exact, not bit-identical; a KLD-gated follow-up.
 - Not in the installed service until a reinstall (ask the user).
+
+## B2: fused small elementwise operations (`680d1b2`, `a8aa4d3`, `OLLAMA_INKLING_FUSE`, default on)
+
+Fused, all behind `OLLAMA_INKLING_FUSE` (`off` = the unfused graph):
+- **Gate/up on slot banks:** the compiled NVFP4 gate/up epilogue ran only on full 128-expert banks, so SSD-cache slot banks ran
+  the eager chain (~17 kernels). It now also runs on slot banks. Affine and weight-only banks get a compiled FP32-cast + SwiGLU.
+- **Down epilogue:** the NVFP4 down outer scale, BF16 rounding and FP32 widening are one kernel.
+- **Router selection:** sigmoid + bias is one kernel.
+- **Residual adds:** both adds (after attention, after the experts) run inside the output short-conv kernels.
+- **Head:** the vocabulary softcap is one kernel.
+- **Constant work done once:** FP32 norm weights at load; one norm for a local layer's identical q/k/v inputs; one padded row
+  tile per projection input.
+- **Router FP32 cast:** it was already free (oQ stores the router as FP32; `astype` to the same dtype is a no-op).
+
+Same settings for every run: 2 GB budget (446 slots), chunk scratch 128, threshold 0.08, router prefetch.
+`runs/kld-fuse-{off,on,split,split-off}`.
+
+| | off | on |
+|---|---|---|
+| ms/token | 131.4 | 133.1 |
+| read wait | 52.5 | 54.9 |
+| GPU wait at the 48 syncs | 62.9 | 62.7 |
+| host | 2.0 | 1.8 |
+| rest (graph build + final eval) | 14.0 | 13.7 |
+| GPU + host + rest | 78.9 | 78.2 |
+
+**Split per token** (`OLLAMA_INKLING_PROFILE=split`, each stage synced; off and on both at 2 GB):
+
+| stage | off | on | change |
+|---|---|---|---|
+| pre-attention | 12.6 | 12.4 | -0.2 |
+| attention + output conv (on: + residual add) | 29.6 | 29.3 | -0.3 |
+| FFN input | 10.4 | 10.4 | 0 |
+| router (sync) | 13.0 | 12.8 | -0.2 |
+| MoE + FFN conv + add | 33.3 | 30.6 | -2.7 |
+| head + rest | 15.5 | 14.3 | -1.2 |
+| split total ms/token | 169.7 | 165.4 | -4.3 |
+
+The 1 GB split above (MoE 37.6) is not a fair baseline: at 2 GB the unfused MoE stage is already 33.3.
+
+- **Bit-identical on real weights:** KLD mean/p50/p95/p99/max, top-1, dNLL, fetched and dropped routes are equal to full float64
+  precision (0.016464196113582047, top-1 0.9607329842931938).
+- **The first ON run was not identical** (KLD 0.01521 vs 0.01646, `runs/kld-fuse-on-logsigmoid`). Compiled into one kernel,
+  the router's log-sigmoid `-logaddexp(-x, 0)` rounds 1 ulp differently on up to ~40% of values. Each op alone compiles
+  exactly. 1 ulp in a routing weight moves threshold drops. The tiny-model logits tests missed it (the BF16 roundings absorb
+  1 ulp). That fusion is removed, and `TestFuseElementwiseBitIdenticalLargeInputs` now checks each fused kernel bitwise at the
+  real widths.
+- **Speed: ~-0.7 ms/token unsplit, not the estimated -10 to -14.** With every stage synced, fusion saves 4.3-4.6 ms (mostly MoE
+  and head). In the pipelined decode, the small kernels' cost mostly overlaps the larger kernels in the same command buffer.
+  The total moved +1.7 ms because the SSD read wait varied by +2.4 ms, which is noise.
+- **Lesson:** kernel count is not the batch-1 bottleneck on the base M5. The time per visit is in the attention (~0.45 ms)
+  and MoE (~0.6 ms) gathers/matmuls themselves and in the 48 syncs. Next: merged projections (q/r/gate/sink in one matmul,
+  ofnordo's `_qrgs_proj`; needs a kernel-variant check for bit-identity), fewer syncs, the head.
+- Not in the installed service until a reinstall (ask the user).
