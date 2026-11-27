@@ -58,7 +58,8 @@ func Settings(params map[string]any) []api.InklingSetting {
 		if a := cfg.AutoBudget; a.on {
 			// The runner picks it when it loads; this report runs elsewhere
 			// and only shows what a load would pick now.
-			budget.Value = fmt.Sprintf("auto %s-%s, chosen at each load (a load now: %s; the runner log has the loaded value)", formatMB(a.minB), formatMB(a.maxB), formatMB(cfg.BudgetBytes))
+			// Leading number: what a load now would pick (launchers parse it).
+			budget.Value = fmt.Sprintf("%s (auto %s-%s, chosen at each load from free memory; the runner log has the loaded value)", formatMB(cfg.BudgetBytes), formatMB(a.minB), formatMB(a.maxB))
 		}
 	}
 	noCache := ""
