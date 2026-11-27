@@ -78,6 +78,29 @@ func nvfp4QMVFromEnv() (bool, error) {
 	}
 }
 
+// envRowTile1 (OLLAMA_INKLING_DECODE_TILE=1) runs a single-row decode's
+// projections unpadded instead of on the 8-row tile that verify forwards use:
+// MLX's one-row kernel streams the weights ~25% faster, but rounds BF16
+// results differently from the tile (near-exact; plain and speculative steps
+// then differ slightly more). Default 8.
+const envDecodeTile = "OLLAMA_INKLING_DECODE_TILE"
+
+var decodeRowTile1 = func() bool {
+	one, _ := decodeTileFromEnv()
+	return one
+}()
+
+func decodeTileFromEnv() (bool, error) {
+	switch v := strings.TrimSpace(os.Getenv(envDecodeTile)); v {
+	case "", "8":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s=%q: want 1 or 8", envDecodeTile, v)
+	}
+}
+
 func fuseFromEnv() (bool, error) {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv(envFuse))); v {
 	case "", "on", "1", "true":

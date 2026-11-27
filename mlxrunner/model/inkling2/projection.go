@@ -19,7 +19,7 @@ func projectTarget(projection nn.LinearLayer, x *mlx.Array) *mlx.Array {
 	}
 	rows, tokens, hidden := x.Dim(0), x.Dim(1), x.Dim(2)
 	total := rows * tokens
-	if total == 0 {
+	if total == 0 || (decodeRowTile1 && total == 1) {
 		return projection.Forward(x)
 	}
 	x = x.Reshape(total, hidden)
@@ -49,7 +49,8 @@ func projectTarget(projection nn.LinearLayer, x *mlx.Array) *mlx.Array {
 // them; each projection sees the same tiles, so the results are unchanged.
 func projectTargets(x *mlx.Array, projections ...nn.LinearLayer) []*mlx.Array {
 	out := make([]*mlx.Array, len(projections))
-	if !fuseKernels || len(projections) < 2 || x.NumDims() != 3 || x.Dim(1) > shortTargetRows || x.Dim(0)*x.Dim(1) == 0 {
+	if !fuseKernels || len(projections) < 2 || x.NumDims() != 3 || x.Dim(1) > shortTargetRows || x.Dim(0)*x.Dim(1) == 0 ||
+		(decodeRowTile1 && x.Dim(0)*x.Dim(1) == 1) {
 		for i, p := range projections {
 			out[i] = projectTarget(p, x)
 		}

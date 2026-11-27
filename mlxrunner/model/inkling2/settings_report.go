@@ -277,6 +277,15 @@ func Settings(params map[string]any) []api.InklingSetting {
 	if nqErr != nil {
 		nqs.Value, nqs.Error = os.Getenv(envNVFP4QMV), nqErr.Error()
 	}
+	tile1, dtErr := decodeTileFromEnv()
+	tile := "8"
+	if tile1 {
+		tile = "1"
+	}
+	dts := add("kernels", envDecodeTile, tile, "8", "rows of a single-token decode's projection tile: 1 is faster, 8 matches verify forwards")
+	if dtErr != nil {
+		dts.Value, dts.Error = os.Getenv(envDecodeTile), dtErr.Error()
+	}
 	as, asErr := attnShortFromEnv()
 	at := add("kernels", envAttnShort, onOff(as), "on", "fused relative attention for local windows and short histories too (bit-identical with the FP32 query)")
 	if asErr != nil {
