@@ -109,6 +109,11 @@ func Settings(params map[string]any) []api.InklingSetting {
 	expert(ex, envDraftTau, draftTau, strconv.FormatFloat(defaultDraftTau, 'g', -1, 64), "speculation: a draft row reads an expert no earlier row reads only at or above this weight (off: like row 0)").Unused = notThreshold
 	expert(ex, envDraftRough, draftRough, strconv.FormatFloat(defaultDraftRough, 'g', -1, 64),
 		"speculation: stop accepting at a draft row that drops more than this extra mass per visit").Unused = firstNonEmpty(notThreshold, unless("draft rows are off", !cfg.DraftRows.On))
+	share := "off"
+	if cfg.DraftRows.Share > 0 {
+		share = strconv.FormatFloat(cfg.DraftRows.Share, 'g', -1, 64)
+	}
+	expert(ex, envDraftShare, share, "off", "speculation: a draft row adds a resident expert no earlier row uses only at or above this weight (cheaper verify gathers)").Unused = firstNonEmpty(notThreshold, unless("draft rows are off", !cfg.DraftRows.On))
 
 	notFast := unless("expert mode is "+cfg.Mode.String(), cfg.Mode != expertModeFast)
 	expert(ex, envFastPolicy, cfg.FastPolicy.String(), def.FastPolicy.String(), "fast mode, missing expert: substitute, drop or drop-renorm").Unused = notFast

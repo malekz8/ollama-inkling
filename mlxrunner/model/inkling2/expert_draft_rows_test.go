@@ -1,6 +1,7 @@
 package inkling2
 
 import (
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -38,16 +39,16 @@ func TestDraftKeep(t *testing.T) {
 	base := []bool{true, true, true, true, false} // the threshold rule drops expert 5
 	loaded := map[int32]bool{3: true}             // an earlier row reads expert 3
 	keep := make([]bool, len(ids))
-	extra := draftKeep(draftRowPolicy{On: true, Tau: 0.2}, ids, norm, resident, base, loaded, keep)
+	extra := draftKeep(draftRowPolicy{On: true, Tau: 0.2}, ids, norm, resident, base, loaded, nil, keep)
 	// 1 resident, 2 >= tau, 3 loaded by an earlier row, 4 dropped (extra 0.1), 5 dropped by the rule itself
 	if !slices.Equal(keep, []bool{true, true, true, false, false}) || extra != 0.1 {
 		t.Fatalf("keep %v extra %v", keep, extra)
 	}
-	extra = draftKeep(draftRowPolicy{On: true, Tau: 1}, ids, norm, resident, base, loaded, keep)
+	extra = draftKeep(draftRowPolicy{On: true, Tau: 1}, ids, norm, resident, base, loaded, nil, keep)
 	if !slices.Equal(keep, []bool{true, false, true, false, false}) || extra < 0.3999 || extra > 0.4001 {
 		t.Fatalf("tau 1: keep %v extra %v", keep, extra)
 	}
-	extra = draftKeep(draftRowPolicy{On: true, Tau: 0}, ids, norm, resident, base, loaded, keep)
+	extra = draftKeep(draftRowPolicy{On: true, Tau: 0}, ids, norm, resident, base, loaded, nil, keep)
 	if !slices.Equal(keep, base) || extra != 0 {
 		t.Fatalf("tau 0 must keep what the rule keeps: %v extra %v", keep, extra)
 	}
@@ -164,5 +165,26 @@ func TestParseExpertPolicyVerifyOptions(t *testing.T) {
 		if _, err := ParseExpertPolicy(bad); err == nil {
 			t.Errorf("%q parsed", bad)
 		}
+	}
+}
+
+// Share drops a draft row's resident expert that no earlier row uses when it
+// weighs less than Share, and keeps shared or heavy ones.
+func TestDraftKeepShare(t *testing.T) {
+	ids := []int32{1, 2, 3, 4}
+	norm := []float64{0.4, 0.3, 0.2, 0.1}
+	resident := []bool{true, true, true, true}
+	base := []bool{true, true, true, true}
+	used := map[int32]bool{2: true}
+	keep := make([]bool, 4)
+	extra := draftKeep(draftRowPolicy{On: true, Tau: 0.15, Share: 0.25}, ids, norm, resident, base, map[int32]bool{}, used, keep)
+	want := []bool{true, true, false, false}
+	for j := range want {
+		if keep[j] != want[j] {
+			t.Fatalf("keep %v, want %v", keep, want)
+		}
+	}
+	if math.Abs(extra-0.3) > 1e-12 {
+		t.Fatalf("extra %g, want 0.3", extra)
 	}
 }

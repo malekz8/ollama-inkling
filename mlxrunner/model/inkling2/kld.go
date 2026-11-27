@@ -50,7 +50,7 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 	if err != nil {
 		return p, err
 	}
-	draftTau, rough := "", ""
+	draftTau, rough, share := "", "", ""
 	for _, o := range opts[1:] {
 		switch {
 		case strings.HasPrefix(o, "block"):
@@ -61,6 +61,8 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 			draftTau = o[len("draft"):]
 		case strings.HasPrefix(o, "rough"):
 			rough = o[len("rough"):]
+		case strings.HasPrefix(o, "share"):
+			share = o[len("share"):]
 		case strings.HasPrefix(o, "v") && strings.Contains(o, "="):
 			if p.mode != expertModeThreshold {
 				return p, fmt.Errorf("policy %q: per-visit taus (+vA-B=tau) need a threshold policy", spec)
@@ -78,7 +80,7 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 				}
 			}
 		default:
-			return p, fmt.Errorf("policy %q: unknown option %q (want +blockK, +draftT, +roughM, +vA-B=tau)", spec, o)
+			return p, fmt.Errorf("policy %q: unknown option %q (want +blockK, +draftT, +roughM, +shareS, +vA-B=tau)", spec, o)
 		}
 	}
 	if (draftTau != "" || rough != "") && (p.block == 0 || p.mode != expertModeThreshold) {
@@ -89,6 +91,9 @@ func ParseExpertPolicy(spec string) (ExpertPolicy, error) {
 	}
 	if draftTau != "" {
 		if p.draft, err = parseDraftRowPolicy(draftTau, rough); err != nil {
+			return p, fmt.Errorf("policy %q: %w", spec, err)
+		}
+		if p.draft.Share, err = parseDraftShare(share); err != nil {
 			return p, fmt.Errorf("policy %q: %w", spec, err)
 		}
 	}
@@ -152,6 +157,9 @@ func (p ExpertPolicy) String() string {
 	}
 	if p.draft.On {
 		s += "+draft" + strconv.FormatFloat(p.draft.Tau, 'g', -1, 64) + "+rough" + strconv.FormatFloat(p.draft.RoughMass, 'g', -1, 64)
+		if p.draft.Share > 0 {
+			s += "+share" + strconv.FormatFloat(p.draft.Share, 'g', -1, 64)
+		}
 	}
 	return s
 }

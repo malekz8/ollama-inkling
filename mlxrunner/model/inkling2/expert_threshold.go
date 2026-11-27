@@ -242,11 +242,11 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 	// Speculative verify forward with the draft-row policy (expert_draft_rows.go):
 	// rows after the first reuse what earlier rows read.
 	verify := c.verify.on && len(c.verify.extra) == rows
-	var loaded map[int32]bool
+	var loaded, used map[int32]bool
 	var base []bool
 	if verify {
 		c.verify.visits++
-		loaded = map[int32]bool{}
+		loaded, used = map[int32]bool{}, map[int32]bool{}
 		base = make([]bool, k)
 	}
 	for row := range rows {
@@ -266,12 +266,15 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 		}
 		if verify && row > 0 {
 			copy(base, keep[row*k:(row+1)*k])
-			c.verify.extra[row] += draftKeep(c.cfg.DraftRows, ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, keep[row*k:(row+1)*k])
+			c.verify.extra[row] += draftKeep(c.cfg.DraftRows, ids[row*k:(row+1)*k], norm, resident[row*k:(row+1)*k], base, loaded, used, keep[row*k:(row+1)*k])
 		}
 		for j := range k {
 			p := row*k + j
-			if verify && keep[p] && !resident[p] {
-				loaded[ids[p]] = true
+			if verify && keep[p] {
+				used[ids[p]] = true
+				if !resident[p] {
+					loaded[ids[p]] = true
+				}
 			}
 			if !resident[p] {
 				misses++

@@ -39,11 +39,17 @@ type draftRowPolicy struct {
 	// RoughMass: the mean extra dropped mass per visit above which a draft
 	// row is rough (0: any extra drop is rough).
 	RoughMass float64
+	// Share > 0: a draft row also drops a resident expert that no earlier
+	// row of the visit uses unless its weight is >= Share. Each such expert
+	// adds its whole weight read to the verify gather, so sharing experts
+	// keeps a verify forward near the cost of a plain step. 0: off.
+	Share float64
 }
 
 const (
 	envDraftTau   = "OLLAMA_INKLING_DRAFT_TAU"
 	envDraftRough = "OLLAMA_INKLING_DRAFT_ROUGH"
+	envDraftShare = "OLLAMA_INKLING_DRAFT_SHARE"
 	// The defaults: the fastest setting measured with no visible damage.
 	defaultDraftTau   = 0.15
 	defaultDraftRough = 0.2
@@ -55,7 +61,11 @@ func (p draftRowPolicy) String() string {
 	if !p.On {
 		return "off"
 	}
-	return "tau:" + strconv.FormatFloat(p.Tau, 'g', -1, 64) + ":rough:" + strconv.FormatFloat(p.RoughMass, 'g', -1, 64)
+	s := "tau:" + strconv.FormatFloat(p.Tau, 'g', -1, 64) + ":rough:" + strconv.FormatFloat(p.RoughMass, 'g', -1, 64)
+	if p.Share > 0 {
+		s += ":share:" + strconv.FormatFloat(p.Share, 'g', -1, 64)
+	}
+	return s
 }
 
 // parseDraftRowPolicy reads "off", "" (the default policy), or a tau
@@ -84,7 +94,26 @@ func parseDraftRowPolicy(tau, rough string) (draftRowPolicy, error) {
 }
 
 func draftRowPolicyFromEnv() (draftRowPolicy, error) {
-	return parseDraftRowPolicy(os.Getenv(envDraftTau), os.Getenv(envDraftRough))
+	p, err := parseDraftRowPolicy(os.Getenv(envDraftTau), os.Getenv(envDraftRough))
+	if err != nil || !p.On {
+		return p, err
+	}
+	p.Share, err = parseDraftShare(os.Getenv(envDraftShare))
+	return p, err
+}
+
+// parseDraftShare reads the share weight: "" or "off" is 0 (off), else a
+// number in [0, 1].
+func parseDraftShare(v string) (float64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.EqualFold(v, "off") {
+		return 0, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(f) || f < 0 || f > 1 {
+		return 0, fmt.Errorf("%s=%q: want off or a number in [0, 1]", envDraftShare, v)
+	}
+	return f, nil
 }
 
 // verifyState is one verify forward's per-row bookkeeping.
@@ -125,12 +154,16 @@ func (v *verifyState) rough(policy draftRowPolicy) []bool {
 // what the threshold rule keeps (resident or fetched), resident which chosen
 // experts are resident, loaded the experts earlier rows of this visit keep.
 // It returns the row's keep flags and the extra dropped mass (norm weights).
-func draftKeep(p draftRowPolicy, ids []int32, norm []float64, resident, base []bool, loaded map[int32]bool, keep []bool) float64 {
+// used holds every expert earlier rows keep (Share).
+func draftKeep(p draftRowPolicy, ids []int32, norm []float64, resident, base []bool, loaded, used map[int32]bool, keep []bool) float64 {
 	var extra float64
 	for j, id := range ids {
 		switch {
 		case !base[j]:
 			keep[j] = false // the threshold rule drops it anyway
+		case p.Share > 0 && resident[j] && !used[id] && norm[j] < p.Share:
+			keep[j] = false
+			extra += norm[j]
 		case resident[j] || loaded[id]:
 			keep[j] = true
 		case p.Tau < 1 && norm[j] >= p.Tau:
