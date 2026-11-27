@@ -175,6 +175,33 @@ ppl vs exact moves against KLD in these rows: it is the noisier of the two here.
 - Run-to-run spread is about ±1.5 tok/s.
 - Drafter at 4 GB: acceptance 0.4-0.75, ~3-4 drafts and ~2.6 tokens per round.
 
+## 10. GSM8K-30 task gate (1,500-token cap, `runs/gate_20t.sh`, `runs/gate-20t/`)
+
+Drafter on (`oq4e-mtp`), greedy, effort none, scratch server. Base = 2750 MB, 8-row tile, τ 0.08, with today's lossless changes.
+
+| setting | correct | capped | mean tokens |
+|---|---|---|---|
+| A: prelude/coda taus + 1-row tile, auto budget | **29/30** | 0 | 297 |
+| B: 1-row tile, auto budget | 28/30 | 1 | 299 |
+| base | 28/30 | 1 | 311 |
+
+The settings differ only on gsm8k/87: B and base hit the cap there, while A finished in 1,473 tokens. A passes the task gate.
+
+**User's choice (2026-11-27): A + auto budget**, accepted over the ppl rule (A is +2.1-2.7% ppl vs exact; KLD 0.020-0.024).
+
+## Where it stopped, second pause (2026-11-27 afternoon, user: "pause for now, wrap it up safely")
+
+**State:**
+- The fork is at `a390dba`, tree clean.
+- Nothing of ours is running: scratch servers stopped, no model loaded.
+- **The service is NOT reinstalled.** It still runs `eeb9625` at 2750 MB. The user chose A + auto, but the reinstall itself still needs their OK.
+
+**To install A + auto, after the user's go-ahead:**
+- Rebuild the server: `go build -o ollama .`
+- Install: `BUDGET_MB=auto VISITS=v0-5=0.16+v42-47=0.12 TILE=1 zsh install/install.sh`. It keeps KV tiered, ctx 32768 and the web setting, and backs up the old build first (cp -R ~/.local/ollama-inkling ~/.local/ollama-inkling-eeb9625.bak).
+- Then a sanity chat and `python3 -I runs/chat_bench.py --port 11435 --label service-a-auto`.
+- The studio launcher reads the budget as the first number of the settings value; with auto it is the MB a load would pick now.
+
 ## Where it stopped (2026-11-27, user: "wrap it up and pause safely")
 
 **State:**
