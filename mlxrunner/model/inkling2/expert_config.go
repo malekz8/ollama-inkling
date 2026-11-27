@@ -89,8 +89,8 @@ type expertCacheConfig struct {
 	BudgetBytes int64
 	// AutoBudget is set when BudgetBytes was chosen from free memory.
 	AutoBudget autoBudget
-	Mode        expertMode
-	Plan        *expertPlan
+	Mode       expertMode
+	Plan       *expertPlan
 	// RouteLog appends routing counts and mass per (layer, pass, expert) as
 	// JSON lines every RouteLogEvery tokens.
 	RouteLog      string
