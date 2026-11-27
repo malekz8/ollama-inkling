@@ -55,6 +55,9 @@ func Settings(params map[string]any) []api.InklingSetting {
 		if !envSet(envExpertBudget) {
 			budget.Source = "plan"
 		}
+		if a := cfg.AutoBudget; a.on {
+			budget.Value = fmt.Sprintf("auto %s-%s: %s", formatMB(a.minB), formatMB(a.maxB), formatMB(cfg.BudgetBytes))
+		}
 	}
 	noCache := ""
 	if !enabled {

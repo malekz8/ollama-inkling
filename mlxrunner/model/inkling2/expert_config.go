@@ -87,6 +87,8 @@ func parseExpertMode(s string) (expertMode, error) {
 
 type expertCacheConfig struct {
 	BudgetBytes int64
+	// AutoBudget is set when BudgetBytes was chosen from free memory.
+	AutoBudget autoBudget
 	Mode        expertMode
 	Plan        *expertPlan
 	// RouteLog appends routing counts and mass per (layer, pass, expert) as
@@ -243,7 +245,13 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 			return cfg, false, err
 		}
 	}
-	if v := os.Getenv(envExpertBudget); v != "" {
+	if a, isAuto, err := parseAutoBudget(os.Getenv(envExpertBudget)); err != nil {
+		return cfg, false, err
+	} else if isAuto {
+		cfg.AutoBudget = a
+		free, ferr := reclaimableMemory()
+		cfg.BudgetBytes = a.choose(free, ferr, cfg.Prefetch.PoolBytes, int64(mlxCacheLimitMB())<<20)
+	} else if v := os.Getenv(envExpertBudget); v != "" {
 		mb, err := strconv.ParseFloat(v, 64)
 		if err != nil || mb < 0 {
 			return cfg, false, fmt.Errorf("%s=%q: want megabytes", envExpertBudget, v)
