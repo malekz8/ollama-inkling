@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Real-chat decode speed through a fork server's OpenAI endpoint (what the studio shim sends).
+"""Real-chat decode speed through a fork server (the same request the studio shim sends, native API).
 
     python3 -I runs/chat_bench.py --port 11502 --model inkling2-mini:oq4e-mtp --label base \
         --efforts none,high --tokens 400 --out runs/chat-bench.jsonl
 
-Streams /v1/chat/completions with synthetic prompts (never the user's chats), greedy, and times
-decode from the first streamed token to the last: tok/s = (completion_tokens - 1) / that time.
-Prefill (time to first token) is reported apart. One warm-up request first. Rows go to --out
-as JSON lines with the label. Stdlib only.
+Posts /api/chat with synthetic prompts (never the user's chats), greedy, think false for effort
+"none" (Inkling still thinks, hidden, as the OpenAI endpoint's reasoning_effort none does) or the
+effort name, and reports the server's own decode rate: eval_count / eval_duration (hidden
+thinking included). Prefill is reported apart. One warm-up request first. Rows go to --out as
+JSON lines with the label. Stdlib only.
 """
 
 import argparse
@@ -28,37 +29,17 @@ PROMPTS = [
 
 
 def stream(base, model, prompt, effort, tokens):
-    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
-                       "seed": 1, "max_tokens": tokens, "reasoning_effort": effort, "stream": True,
-                       "stream_options": {"include_usage": True}}).encode()
-    req = urllib.request.Request(base + "/v1/chat/completions", data=body, headers={"Content-Type": "application/json"})
-    start = time.time()
-    first = last = None
-    usage, pieces, chunks = {}, [], 0
+    think = False if effort == "none" else effort
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False,
+                       "think": think, "options": {"temperature": 0, "seed": 1, "num_predict": tokens}}).encode()
+    req = urllib.request.Request(base + "/api/chat", data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=3600) as r:
-        for raw in r:
-            line = raw.decode().strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            ev = json.loads(data)
-            if ev.get("usage"):
-                usage = ev["usage"]
-            for ch in ev.get("choices", []):
-                d = ch.get("delta", {})
-                text = (d.get("content") or "") + (d.get("reasoning") or d.get("reasoning_content") or "")
-                if text:
-                    now = time.time()
-                    first = first or now
-                    last = now
-                    chunks += 1
-                    pieces.append(d.get("content") or "")
-    n = usage.get("completion_tokens", chunks)
-    dec = (last - first) if first and last and last > first else 0
-    return {"tokens": n, "ttft_s": (first or time.time()) - start, "decode_s": dec,
-            "tok_s": (n - 1) / dec if dec > 0 and n > 1 else 0.0, "text": "".join(pieces)}
+        out = json.load(r)
+    n, dur = out.get("eval_count", 0), out.get("eval_duration", 0) / 1e9
+    msg = out.get("message", {})
+    return {"tokens": n, "ttft_s": out.get("prompt_eval_duration", 0) / 1e9, "decode_s": dur,
+            "tok_s": n / dur if dur > 0 else 0.0, "text": msg.get("content") or "",
+            "thinking_chars": len(msg.get("thinking") or "")}
 
 
 def main():
@@ -79,14 +60,14 @@ def main():
             r = stream(base, a.model, p, effort, a.tokens)
             r.update(label=a.label, effort=effort, prompt=i, model=a.model, time=time.strftime("%Y-%m-%dT%H:%M:%S"))
             rows.append(r)
-            print("%-10s effort %-5s prompt %d: %4d tokens, %.2f tok/s, ttft %.1f s" % (
+            print("%-10s effort %-5s prompt %d: %4d tokens, %.2f tok/s, prefill %.1f s" % (
                 a.label, effort, i, r["tokens"], r["tok_s"], r["ttft_s"]), flush=True)
             with open(a.out, "a") as f:
                 f.write(json.dumps(r) + "\n")
     for effort in a.efforts.split(","):
         sel = [r for r in rows if r["effort"] == effort and r["tok_s"] > 0]
         if sel:
-            tot = sum(r["tokens"] - 1 for r in sel) / sum(r["decode_s"] for r in sel)
+            tot = sum(r["tokens"] for r in sel) / sum(r["decode_s"] for r in sel)
             print("%s effort %s: %.2f tok/s overall (median %.2f), %d runs" % (
                 a.label, effort, tot, statistics.median(r["tok_s"] for r in sel), len(sel)))
 
