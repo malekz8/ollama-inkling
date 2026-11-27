@@ -161,7 +161,7 @@ func (p fastPolicy) String() string {
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, ReadChunkKB: 1024, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true, Overlap: true}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 8, ReadChunkKB: 1024, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true, Overlap: true}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):

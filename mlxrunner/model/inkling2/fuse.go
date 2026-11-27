@@ -35,25 +35,26 @@ var fuseKernels = func() bool {
 
 // envAttnShort runs the fused relative-attention kernel for histories below
 // the device's native split threshold too (local windows and short global
-// histories), instead of the FP32-history fallback. Near-exact, KLD-gated.
+// histories), instead of the FP32-history fallback. Inkling's query is FP32,
+// and there the kernel matches MLX's SDPA bit for bit (mlx
+// TestRelativeAttentionShortWindow; real weights: same KLD to the last
+// digit, 113.8 -> 110.8 ms/token). On by default.
 const envAttnShort = "OLLAMA_INKLING_ATTN_SHORT"
 
 var attnShort = func() bool {
-	on, err := attnShortFromEnv()
-	if err == nil {
-		mlx.RelativeAttentionShort = on
-	}
-	return on && err == nil
+	on, _ := attnShortFromEnv()
+	mlx.RelativeAttentionShort = on
+	return on
 }()
 
 func attnShortFromEnv() (bool, error) {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv(envAttnShort))); v {
-	case "", "off", "0", "false":
-		return false, nil
-	case "on", "1", "true":
+	case "", "on", "1", "true":
 		return true, nil
+	case "off", "0", "false":
+		return false, nil
 	default:
-		return false, fmt.Errorf("%s=%q: want on or off", envAttnShort, v)
+		return true, fmt.Errorf("%s=%q: want on or off", envAttnShort, v)
 	}
 }
 

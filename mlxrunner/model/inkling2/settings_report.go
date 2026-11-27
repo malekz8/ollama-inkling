@@ -265,7 +265,7 @@ func Settings(params map[string]any) []api.InklingSetting {
 		fz.Value, fz.Error = os.Getenv(envFuse), fuseErr.Error()
 	}
 	as, asErr := attnShortFromEnv()
-	at := add("kernels", envAttnShort, onOff(as), "off", "fused relative attention for local windows and short histories too (near-exact)")
+	at := add("kernels", envAttnShort, onOff(as), "on", "fused relative attention for local windows and short histories too (bit-identical with the FP32 query)")
 	if asErr != nil {
 		at.Value, at.Error = os.Getenv(envAttnShort), asErr.Error()
 	}
