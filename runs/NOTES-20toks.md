@@ -86,6 +86,44 @@ Both rows ran at 2 GB before the chunked reads. The first sweep was stopped afte
 
 Raising the prelude cuts fetches 11-16% while ppl improves (KLD rises at 0.16). It is a strong candidate for the lossy stack, inside the user's ≤ +1.5% ppl rule.
 
+## 5. Taus for prelude and coda on the new read path (`runs/kld-20t-tau2`, `-tau3`)
+
+2 GB, eval_text, against the exact reference. All rows have overlap, chunked reads and short-window attention on.
+
+| policy | ms/t | read wait | fetches/t | KLD | ppl |
+|---|---|---|---|---|---|
+| weight:0.08 (today) | 110.8 | 40.9 | 78.6 | 0.0165 | +1.13% |
+| +v0-5=0.16 | 107.6 | 36.3 | 65.9 | 0.0197 | +0.52% |
+| +v0-5=0.24 | 106.0 | 36.0 | 62.3 | 0.0407 | +3.32% |
+| +v0-5=0.16+v42-47=0.10 | 111.2 | 38.1 | 61.4 | 0.0219 | +0.80% |
+| **+v0-5=0.16+v42-47=0.12** | **101.3** | 32.1 | 58.3 | 0.0251 | **+1.05%** |
+| +v0-5=0.20+v42-47=0.12 | 102.9 | 31.9 | 56.1 | 0.0333 | +1.86% |
+| weight:0.1+v0-5=0.16+v42-47=0.12 | 95.3 | 24.6 | 45.7 | 0.0299 | +2.45% |
+
+- **Chosen stack:** `weight:0.08+v0-5=0.16+v42-47=0.12`, i.e. `OLLAMA_INKLING_THRESHOLD_VISITS=v0-5=0.16+v42-47=0.12`. It is inside the +1.5% rule.
+- Prelude above 0.16 breaks quality fast; so does a core τ of 0.1.
+- Single ms/t points vary by ±3 ms with the text.
+
+## 6. Drafter verify cost (block 3 = 4 rows, every draft accepted, teacher-forced)
+
+| draft rows | ms per verify | kept/verify | rough rows | KLD (kept) | ppl |
+|---|---|---|---|---|---|
+| draft0.15+rough0.2 | 175 | 3.79 | 5% | 0.049 | +6.1% |
+| +share0.2 | 165 | 1.06 | 96% | 0.137 | +19% |
+| +share0.35 | 165 | 1.03 | 98% | 0.311 | +67% |
+
+- **The verify costs 1.73× a plain step (101 ms).** Most of the extra is SSD reads: read wait 71 vs 32 ms per forward. Draft rows fetch experts weighing ≥ 0.15. GPU wait is 66 vs 54 ms.
+- **The share rule (`OLLAMA_INKLING_DRAFT_SHARE`, `92c33d8`, off) fails:** rows share too few experts, so almost all go rough. Keep it off.
+- **Watch:** with every draft accepted, the kept draft rows sit at ppl +6.1% on top of the prelude/coda taus. In real speculation only accepted rows count, but the stack's quality with the drafter needs the GSM8K check. A lower rough cap (0.1) is the fallback.
+
+## 7. Small kernels and budget
+
+- **Custom NVFP4 gather QMV for every small decode gather** (`OLLAMA_INKLING_NVFP4_QMV`, `7064498`, off): bit-identical; 101.3 → 100.3 ms/t, within noise.
+- **Budget follows free memory at load** (`OLLAMA_INKLING_EXPERT_BUDGET_MB=auto[:MIN-MAX]`, `d0d087d`):
+  - default range 2000-5000 MB;
+  - it takes reclaimable memory minus 2.5 GB for the rest of the model, 2 GB margin, pool and MLX cache.
+- **Route-trace what-if:** 78 fetches/token at 2000 MB, 61 at 2750, 48 at 3500, 36 at 4500, 27 at 5500.
+
 ## Where it stopped (2026-11-27, user: "wrap it up and pause safely")
 
 **State:**
