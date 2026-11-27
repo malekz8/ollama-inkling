@@ -25,6 +25,7 @@ const (
 	envRouteLog         = "OLLAMA_INKLING_ROUTE_LOG"
 	envRouteLogEvery    = "OLLAMA_INKLING_ROUTE_LOG_EVERY"
 	envExpertReaders    = "OLLAMA_INKLING_EXPERT_READERS"
+	envReadChunkKB      = "OLLAMA_INKLING_READ_CHUNK_KB"
 	envExpertPromote    = "OLLAMA_INKLING_EXPERT_PROMOTE"
 	envExpertFastTokens = "OLLAMA_INKLING_EXPERT_FAST_TOKENS"
 	envFastPolicy       = "OLLAMA_INKLING_FAST_POLICY"
@@ -94,6 +95,9 @@ type expertCacheConfig struct {
 	RouteLogEvery int
 	// Readers is the number of parallel blob readers.
 	Readers int
+	// ReadChunkKB splits on-demand expert reads into jobs of this many KB
+	// shared by all readers (0: one reader per expert).
+	ReadChunkKB int
 	// Promote bounds the experts the fast mode starts reading per token.
 	Promote int
 	// FastTokens is the largest number of tokens per sequence in a forward
@@ -157,7 +161,7 @@ func (p fastPolicy) String() string {
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true, Overlap: true}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, ReadChunkKB: 1024, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true, Overlap: true}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):
@@ -293,6 +297,7 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 	}{
 		{envRouteLogEvery, &cfg.RouteLogEvery, 1},
 		{envExpertReaders, &cfg.Readers, 1},
+		{envReadChunkKB, &cfg.ReadChunkKB, 0},
 		{envExpertPromote, &cfg.Promote, 0},
 		{envExpertFastTokens, &cfg.FastTokens, 0},
 		{envPrefetchN, &cfg.Prefetch.N, 1},

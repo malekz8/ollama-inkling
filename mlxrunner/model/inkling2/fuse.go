@@ -33,6 +33,30 @@ var fuseKernels = func() bool {
 	return on || err != nil
 }()
 
+// envAttnShort runs the fused relative-attention kernel for histories below
+// the device's native split threshold too (local windows and short global
+// histories), instead of the FP32-history fallback. Near-exact, KLD-gated.
+const envAttnShort = "OLLAMA_INKLING_ATTN_SHORT"
+
+var attnShort = func() bool {
+	on, err := attnShortFromEnv()
+	if err == nil {
+		mlx.RelativeAttentionShort = on
+	}
+	return on && err == nil
+}()
+
+func attnShortFromEnv() (bool, error) {
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv(envAttnShort))); v {
+	case "", "off", "0", "false":
+		return false, nil
+	case "on", "1", "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s=%q: want on or off", envAttnShort, v)
+	}
+}
+
 func fuseFromEnv() (bool, error) {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv(envFuse))); v {
 	case "", "on", "1", "true":

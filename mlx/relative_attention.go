@@ -17,6 +17,11 @@ var relativeAttentionParts = sync.OnceValue(func() int {
 
 // relativeAttentionMinKeys is the shortest visible history the fused path
 // takes: where MLX itself moves single-query attention to its split kernel.
+// RelativeAttentionShort lets RelativePositionAttention run its split kernel
+// for histories shorter than the device's native split threshold (local
+// windows and short global histories). Off: bit-identical to MLX's SDPA.
+var RelativeAttentionShort bool
+
 var relativeAttentionMinKeys = sync.OnceValue(func() int {
 	return relativeAttentionSplitMinKeys(kernelDevice())
 })
@@ -92,9 +97,11 @@ func RelativePositionAttention(q, k, v, table, sink *Array, window int, scale fl
 	if queries > 8 {
 		return relativeAttentionPrefill(q, k, v, table, sink, window, scale)
 	}
-	// Match single-query native SDPA on long visible histories.
+	// Match single-query native SDPA on long visible histories. With
+	// RelativeAttentionShort the split kernel also runs below that, where MLX
+	// would pick its one-pass kernel: near-exact, not bit-identical.
 	minKeys := relativeAttentionMinKeys()
-	if keys-queries+1 < minKeys || (window > 0 && window < minKeys) {
+	if !RelativeAttentionShort && (keys-queries+1 < minKeys || (window > 0 && window < minKeys)) {
 		return nil
 	}
 	parts := relativeAttentionParts()

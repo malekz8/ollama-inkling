@@ -117,12 +117,40 @@ type expertStore struct {
 	activeMu    sync.Mutex
 	active      map[[2]int]int
 	duplicates  int
+
+	// chunkBytes > 0 splits each on-demand read into jobs of about that
+	// many bytes that all readers share (OLLAMA_INKLING_READ_CHUNK_KB), so
+	// one missing expert reads at the SSD's queue depth instead of one
+	// reader's. Prefetch reads stay whole.
+	chunkBytes int64
 }
 
 type expertReadJob struct {
 	layer, expert int
 	dst           [expertParts][]byte
 	done          func(error)
+	// chunk is set on one piece of a chunked on-demand read.
+	chunk *expertChunk
+}
+
+// expertSegment is a byte range of one part of an expert.
+type expertSegment struct {
+	part   int
+	off, n int64
+}
+
+// expertChunk is one job of a chunked read: a few segments, read in order.
+type expertChunk struct {
+	segments []expertSegment
+	group    *expertChunkGroup
+}
+
+// expertChunkGroup completes a chunked read when its last job finishes.
+type expertChunkGroup struct {
+	left atomic.Int32
+	mu   sync.Mutex
+	err  error
+	done func(error)
 }
 
 // expertLowJob is a prefetch read. start runs on the reader right before
@@ -266,7 +294,9 @@ func openExpertStore(c textConfig, blobs map[string]string, readers int) (*exper
 func (s *expertStore) startReaders(readers int) {
 	readers = max(1, readers)
 	s.qcond = sync.NewCond(&s.qmu)
-	s.lowMax = max(1, readers-1)
+	// At most three prefetch reads at once (four readers: as before); more
+	// readers serve chunked on-demand reads.
+	s.lowMax = max(1, min(3, readers-1))
 	for range readers {
 		s.workers.Add(1)
 		go s.worker()
@@ -285,6 +315,10 @@ func (s *expertStore) worker() {
 			s.high[0] = expertReadJob{}
 			s.high = s.high[1:]
 			s.qmu.Unlock()
+			if job.chunk != nil {
+				s.readChunk(job)
+				continue
+			}
 			job.done(s.read(job.layer, job.expert, job.dst))
 			continue
 		}
@@ -343,15 +377,106 @@ func (s *expertStore) read(layer, expert int, dst [expertParts][]byte) error {
 
 // submit queues an on-demand read; done runs on a reader goroutine.
 func (s *expertStore) submit(layer, expert int, dst [expertParts][]byte, done func(error)) {
+	var chunks [][]expertSegment
+	if s.chunkBytes > 0 {
+		chunks = s.chunks(layer)
+	}
 	s.qmu.Lock()
 	if s.closed {
 		s.qmu.Unlock()
 		done(errStoreClosed)
 		return
 	}
-	s.high = append(s.high, expertReadJob{layer: layer, expert: expert, dst: dst, done: done})
+	if len(chunks) < 2 {
+		s.high = append(s.high, expertReadJob{layer: layer, expert: expert, dst: dst, done: done})
+		s.qmu.Unlock()
+		s.qcond.Signal()
+		return
+	}
+	g := &expertChunkGroup{done: done}
+	g.left.Store(int32(len(chunks)))
+	if s.trackActive {
+		s.track(layer, expert, 1)
+	}
+	for _, segs := range chunks {
+		s.high = append(s.high, expertReadJob{layer: layer, expert: expert, dst: dst, chunk: &expertChunk{segments: segs, group: g}})
+	}
 	s.qmu.Unlock()
-	s.qcond.Signal()
+	s.qcond.Broadcast()
+}
+
+// chunks splits one expert of layer into jobs of about chunkBytes: large
+// parts in pieces, small parts packed together.
+func (s *expertStore) chunks(layer int) [][]expertSegment {
+	var out [][]expertSegment
+	var cur []expertSegment
+	var size int64
+	for i, t := range s.layers[layer].tensors() {
+		for off := int64(0); off < t.stride; {
+			n := min(t.stride-off, s.chunkBytes-size)
+			cur = append(cur, expertSegment{part: i, off: off, n: n})
+			size += n
+			off += n
+			if size >= s.chunkBytes {
+				out = append(out, cur)
+				cur, size = nil, 0
+			}
+		}
+	}
+	if len(cur) != 0 {
+		out = append(out, cur)
+	}
+	return out
+}
+
+// readChunk reads one job of a chunked read; the last job of its group
+// counts the expert and calls done.
+func (s *expertStore) readChunk(job expertReadJob) {
+	c := job.chunk
+	if s.readDelay > 0 {
+		time.Sleep(s.readDelay)
+	}
+	tensors := s.layers[job.layer].tensors()
+	var err error
+	for _, seg := range c.segments {
+		t := tensors[seg.part]
+		dst := job.dst[seg.part][seg.off : seg.off+seg.n]
+		if _, e := t.file.f.ReadAt(dst, t.offset+int64(job.expert)*t.stride+seg.off); e != nil {
+			err = fmt.Errorf("read layer %d expert %d from %s: %w", job.layer, job.expert, t.file.path, e)
+			break
+		}
+	}
+	g := c.group
+	if err != nil {
+		g.mu.Lock()
+		g.err = errors.Join(g.err, err)
+		g.mu.Unlock()
+	}
+	if g.left.Add(-1) != 0 {
+		return
+	}
+	if s.trackActive {
+		s.track(job.layer, job.expert, -1)
+	}
+	if g.err == nil {
+		s.bytesRead.Add(s.layers[job.layer].bytes())
+		s.reads.Add(1)
+	}
+	g.done(g.err)
+}
+
+// track counts reads of one expert in progress (tests).
+func (s *expertStore) track(layer, expert, d int) {
+	key := [2]int{layer, expert}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	if s.active == nil {
+		s.active = map[[2]int]int{}
+	}
+	if d > 0 && s.active[key] > 0 {
+		s.duplicates++
+	}
+	s.active[key] += d
 }
 
 var errStoreClosed = errors.New("Inkling2 expert store is closed")

@@ -54,3 +54,39 @@ func TestOverlapBitIdentical(t *testing.T) {
 		})
 	})
 }
+
+// Chunked on-demand reads (one expert split across all readers) write the
+// same bytes: same logits and counters as whole-expert reads, with and
+// without direct slots and prefetch.
+func TestChunkedReadsBitIdentical(t *testing.T) {
+	dir := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			c := tinyOQConfig()
+			f := newCacheFixture(t, dir, c, 59)
+			base := thresholdConfig(f, 3, thresholdPolicy{Rule: thresholdWeight, Tau: 0.2})
+			for _, direct := range []bool{true, false} {
+				for _, pf := range []string{"off", "router"} {
+					run := func(kb int) prefetchRun {
+						cfg := withPrefetch(t, base, pf)
+						cfg.DirectSlots, cfg.Overlap, cfg.ReadChunkKB = direct, direct, kb
+						var m *targetModel
+						r := runPrefetch(t, f, cfg, func(cached *targetModel) { m = cached })
+						if kb > 0 && len(m.experts.store.chunks(0)) < 2 {
+							t.Fatalf("chunk %d KB does not split a tiny expert", kb)
+						}
+						return r
+					}
+					whole, chunked := run(0), run(1)
+					if !slices.Equal(whole.logits, chunked.logits) {
+						t.Fatalf("direct %v prefetch %s: chunked logits differ (max |diff| %g)", direct, pf, maxAbsDiff(whole.logits, chunked.logits))
+					}
+					a, b := whole.stats, chunked.stats
+					if a.Loads != b.Loads || a.Misses != b.Misses || a.BytesRead != b.BytesRead || a.Reads != b.Reads {
+						t.Fatalf("direct %v prefetch %s: counters differ: %+v vs %+v", direct, pf, a, b)
+					}
+				}
+			}
+		})
+	})
+}

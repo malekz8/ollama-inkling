@@ -115,6 +115,7 @@ func Settings(params map[string]any) []api.InklingSetting {
 	expert(ex, envExpertFastTokens, strconv.Itoa(cfg.FastTokens), strconv.Itoa(def.FastTokens), "fast mode: forwards of at most this many tokens use resident experts only").Unused = notFast
 
 	expert(ex, envExpertReaders, strconv.Itoa(cfg.Readers), strconv.Itoa(def.Readers), "threads reading experts from the SSD").Unused = noCache
+	expert(ex, envReadChunkKB, strconv.Itoa(cfg.ReadChunkKB), strconv.Itoa(def.ReadChunkKB), "on-demand expert reads split into jobs of this many KB across all readers (0: one reader per expert)").Unused = noCache
 	expert(ex, envExpertPromote, strconv.Itoa(cfg.Promote), strconv.Itoa(def.Promote), "expert reads started per token").Unused = noCache
 
 	noPrefetch := unless("expert mode is fast", cfg.Mode == expertModeFast)
@@ -262,6 +263,11 @@ func Settings(params map[string]any) []api.InklingSetting {
 	fz := add("kernels", envFuse, onOff(fuseOn), "on", "fused small elementwise kernels in the decode graph (bit-identical); off runs the unfused graph")
 	if fuseErr != nil {
 		fz.Value, fz.Error = os.Getenv(envFuse), fuseErr.Error()
+	}
+	as, asErr := attnShortFromEnv()
+	at := add("kernels", envAttnShort, onOff(as), "off", "fused relative attention for local windows and short histories too (near-exact)")
+	if asErr != nil {
+		at.Value, at.Error = os.Getenv(envAttnShort), asErr.Error()
 	}
 
 	// --- memory and debugging -----------------------------------------------

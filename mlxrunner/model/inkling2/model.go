@@ -244,6 +244,7 @@ func (m *targetModel) enableExpertCache(cfg expertCacheConfig, blobs map[string]
 	if err != nil {
 		return err
 	}
+	store.chunkBytes = int64(cfg.ReadChunkKB) << 10
 	m.experts = newExpertCache(cfg, store, m.config)
 	m.skipped = append(m.skipped, store.names...)
 	return nil
