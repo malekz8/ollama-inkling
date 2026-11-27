@@ -55,6 +55,11 @@ type ExpertCacheStats struct {
 	InstallTime  time.Duration
 	HostTime     time.Duration
 	VisitSync    []time.Duration
+	// Per plan visit: read wait, experts loaded, and loaded experts the
+	// prefetch had staged or had in flight.
+	VisitReadWait   []time.Duration
+	VisitLoads      []int64
+	VisitPrefetched []int64
 	// Prefetch is the prefetch setting and PrefetchStats its counters.
 	Prefetch      string
 	PrefetchStats prefetchStats
@@ -163,9 +168,10 @@ type expertCache struct {
 	hook   func(routeEvent)
 
 	// checkInPlace (tests) counts slot writes that moved a bank's buffer.
-	checkInPlace bool
-	bankCopies   int
-	directLoads  int // experts written straight into slot memory
+	checkInPlace  bool
+	bankCopies    int
+	directLoads   int // experts written straight into slot memory
+	overlapVisits int // visits whose resident routes ran during the reads
 
 	buffers map[int64]*sync.Pool
 
@@ -439,6 +445,9 @@ func (c *expertCache) Stats() ExpertCacheStats {
 	c.statsMu.Lock()
 	s := c.stats
 	s.VisitSync = slices.Clone(c.stats.VisitSync)
+	s.VisitReadWait = slices.Clone(c.stats.VisitReadWait)
+	s.VisitLoads = slices.Clone(c.stats.VisitLoads)
+	s.VisitPrefetched = slices.Clone(c.stats.VisitPrefetched)
 	c.statsMu.Unlock()
 	s.BytesRead, s.Reads = c.store.bytesRead.Load(), c.store.reads.Load()
 	s.Prefetch, s.PrefetchStats = c.pf.cfg.String(), c.pf.pool.snapshot()
@@ -503,6 +512,36 @@ func (c *expertCache) countDropped(routes int, mass float64) {
 func (c *expertCache) countVisit(rows int) {
 	c.statsMu.Lock()
 	c.stats.TokenVisits += uint64(rows)
+	c.statsMu.Unlock()
+}
+
+// visitLoaded adds one load's read wait and counts to the current visit.
+func (c *expertCache) visitLoaded(wait time.Duration, fetched []fetchedExpert) {
+	if c.visit < 0 {
+		return
+	}
+	pre := int64(0)
+	for _, f := range fetched {
+		if f.staged != nil || f.prefetched {
+			pre++
+		}
+	}
+	c.statsMu.Lock()
+	grow := func(n int) {
+		for len(c.stats.VisitReadWait) < n {
+			c.stats.VisitReadWait = append(c.stats.VisitReadWait, 0)
+		}
+		for len(c.stats.VisitLoads) < n {
+			c.stats.VisitLoads = append(c.stats.VisitLoads, 0)
+		}
+		for len(c.stats.VisitPrefetched) < n {
+			c.stats.VisitPrefetched = append(c.stats.VisitPrefetched, 0)
+		}
+	}
+	grow(c.visit + 1)
+	c.stats.VisitReadWait[c.visit] += wait
+	c.stats.VisitLoads[c.visit] += int64(len(fetched))
+	c.stats.VisitPrefetched[c.visit] += pre
 	c.statsMu.Unlock()
 }
 

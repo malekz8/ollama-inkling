@@ -406,6 +406,9 @@ type PolicyResult struct {
 	HostMs             float64   `json:"host_ms_per_token"`
 	InstallMs          float64   `json:"install_ms_per_token"`
 	VisitSyncMs        []float64 `json:"visit_sync_ms_per_token,omitempty"`
+	VisitReadWaitMs    []float64 `json:"visit_read_wait_ms_per_token,omitempty"`
+	VisitLoads         []float64 `json:"visit_loads_per_token,omitempty"`
+	VisitPrefetched    []float64 `json:"visit_prefetched_per_token,omitempty"`
 	PrefetchReads      float64   `json:"prefetch_reads_per_token"`
 	PrefetchMB         float64   `json:"prefetch_mb_per_token"`
 	StagedHits         float64   `json:"staged_hits_per_token"`
@@ -760,11 +763,11 @@ func (t *TeacherForced) sweep(o TeacherForcedOptions, score stepFunc) (time.Dura
 }
 
 // combineVisitSync returns a + sign*b per visit in a new slice.
-func combineVisitSync(a, b []time.Duration, sign int) []time.Duration {
-	out := make([]time.Duration, max(len(a), len(b)))
+func combineVisitSync[T ~int64](a, b []T, sign int) []T {
+	out := make([]T, max(len(a), len(b)))
 	copy(out, a)
 	for i, d := range b {
-		out[i] += time.Duration(sign) * d
+		out[i] += T(sign) * d
 	}
 	return out
 }
@@ -790,6 +793,9 @@ func subStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.HostTime -= b.HostTime
 	a.InstallTime -= b.InstallTime
 	a.VisitSync = combineVisitSync(a.VisitSync, b.VisitSync, -1)
+	a.VisitReadWait = combineVisitSync(a.VisitReadWait, b.VisitReadWait, -1)
+	a.VisitLoads = combineVisitSync(a.VisitLoads, b.VisitLoads, -1)
+	a.VisitPrefetched = combineVisitSync(a.VisitPrefetched, b.VisitPrefetched, -1)
 	a.PrefetchStats = a.PrefetchStats.add(b.PrefetchStats, -1)
 	return a
 }
@@ -816,6 +822,9 @@ func addStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.HostTime += b.HostTime
 	a.InstallTime += b.InstallTime
 	a.VisitSync = combineVisitSync(a.VisitSync, b.VisitSync, 1)
+	a.VisitReadWait = combineVisitSync(a.VisitReadWait, b.VisitReadWait, 1)
+	a.VisitLoads = combineVisitSync(a.VisitLoads, b.VisitLoads, 1)
+	a.VisitPrefetched = combineVisitSync(a.VisitPrefetched, b.VisitPrefetched, 1)
 	a.PrefetchStats = a.PrefetchStats.add(b.PrefetchStats, 1)
 	return a
 }
@@ -845,6 +854,15 @@ func (t *TeacherForced) newResult(p string, h refHeader, elapsed time.Duration, 
 	r.SyncWaitMs, r.HostMs, r.InstallMs = ms(s.SyncWait), ms(s.HostTime), ms(s.InstallTime)
 	for _, d := range s.VisitSync {
 		r.VisitSyncMs = append(r.VisitSyncMs, ms(d))
+	}
+	for _, d := range s.VisitReadWait {
+		r.VisitReadWaitMs = append(r.VisitReadWaitMs, ms(d))
+	}
+	for i := range s.VisitLoads {
+		r.VisitLoads = append(r.VisitLoads, s.PerToken(float64(s.VisitLoads[i])))
+	}
+	for i := range s.VisitPrefetched {
+		r.VisitPrefetched = append(r.VisitPrefetched, s.PerToken(float64(s.VisitPrefetched[i])))
 	}
 	r.PrefetchReads, r.PrefetchMB = s.PerToken(float64(ps.Reads)), s.PerToken(float64(ps.Bytes)/1e6)
 	r.StagedHits, r.InflightHits, r.Takeovers = s.PerToken(float64(ps.StagedHits)), s.PerToken(float64(ps.InflightHit)), s.PerToken(float64(ps.Takeovers))

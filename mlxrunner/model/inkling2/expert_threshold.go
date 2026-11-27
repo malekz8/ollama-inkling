@@ -299,6 +299,26 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 	need = slices.Compact(need)
 	c.events.visit(s, pass, rows, ids, w, keep, need, misses, dropped)
 	c.pf.observe(s, ids, w, rows, need, scores)
+	if !grouped && c.cfg.Overlap && misses > 0 && s.fits(need) {
+		kept := weights
+		if dropped != 0 {
+			mask := make([]float32, len(ids))
+			for p := range keep {
+				if keep[p] {
+					mask[p] = 1
+				}
+			}
+			kept = mlx.Mul(weights, mlx.FromValues(mask, rows, k))
+			if c.cfg.Threshold.Renorm {
+				total := mlx.Sum(weights, -1, true)
+				left := mlx.Maximum(mlx.Sum(kept, -1, true), mlx.MulScalar(total, 1e-3))
+				kept = mlx.Mul(kept, mlx.Div(total, left))
+			}
+		}
+		if out := s.overlapped(e, flat, kept, ids, keep, resident, need); out != nil {
+			return out
+		}
+	}
 	if dropped == 0 {
 		if s.fits(need) {
 			s.load(need)

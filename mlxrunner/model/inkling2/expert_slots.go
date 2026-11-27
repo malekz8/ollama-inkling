@@ -390,9 +390,77 @@ func (s *expertSlots) fits(need []int32) bool {
 	return missing <= free
 }
 
+// overlapped runs a decode visit with misses in two gathers so the GPU works
+// while the SSD reads (OLLAMA_INKLING_OVERLAP): the routes on resident experts
+// (and the dropped routes, weight 0, on a resident expert) are queued first,
+// then the missing experts are read straight into victim slots, which no
+// queued route uses, then their routes run. Each route is computed once by
+// the same kernels as in segmented, and the routes are summed per token in
+// their original order, so the result is unchanged. nil when the visit
+// cannot overlap (no direct slots, or no resident route to start with).
+func (s *expertSlots) overlapped(e routedExperts, flat, weights *mlx.Array, ids []int32, keep, resident []bool, need []int32) *mlx.Array {
+	views, ok := s.slotViews()
+	if !ok {
+		return nil
+	}
+	anchor := int32(-1)
+	for p, id := range ids {
+		if keep[p] && resident[p] {
+			anchor = id
+			break
+		}
+	}
+	if anchor < 0 {
+		return nil
+	}
+	fetching := false
+	for p := range ids {
+		if keep[p] && !resident[p] {
+			fetching = true
+			break
+		}
+	}
+	if !fetching {
+		return nil
+	}
+	routed := slices.Clone(ids)
+	var first, second []int32
+	for p := range ids {
+		switch {
+		case !keep[p]:
+			routed[p] = anchor
+			first = append(first, int32(p))
+		case resident[p]:
+			first = append(first, int32(p))
+		default:
+			second = append(second, int32(p))
+		}
+	}
+	outA, orderA := s.routeOutputs(e, flat, weights, routed, first, false)
+	mlx.AsyncEval(outA)
+	s.loadWith(need, views, true)
+	outB, orderB := s.routeOutputs(e, flat, weights, routed, second, false)
+	routeOrder := append(orderA, orderB...)
+	inverse := make([]uint32, len(routeOrder))
+	for i, p := range routeOrder {
+		inverse[p] = uint32(i)
+	}
+	rows, width := flat.Dim(0), flat.Dim(1)
+	c := s.cache
+	c.overlapVisits++
+	down := mlx.Take(mlx.Concatenate([]*mlx.Array{outA, outB}, 0), mlx.FromValues(inverse, len(inverse)), 0).Reshape(rows, e.topK, width)
+	return mlx.Sum(down, 1, false).AsType(flat.DType())
+}
+
 // load makes every expert of need resident, evicting the least recently used
 // unpinned experts outside need. The caller checked that they fit.
 func (s *expertSlots) load(need []int32) {
+	s.loadWith(need, [expertParts][]byte{}, false)
+}
+
+// loadWith is load; with overlap, the reads land in the victims' slots (views)
+// without waiting for queued work on the bank, which reads only slots of need.
+func (s *expertSlots) loadWith(need []int32, overlapViews [expertParts][]byte, overlap bool) {
 	c := s.cache
 	var missing []int
 	for _, e := range need {
@@ -429,6 +497,10 @@ func (s *expertSlots) load(need []int32) {
 	if len(victims) < len(missing) {
 		panic(fmt.Sprintf("Inkling2 expert cache layer %d: %d missing experts for %d free slots", s.layer, len(missing), len(victims)))
 	}
+	if overlap {
+		s.loadDirectWith(missing, victims, overlapViews, false)
+		return
+	}
 	if views, ok := s.slotViews(); ok {
 		s.loadDirect(missing, victims, views)
 		return
@@ -441,6 +513,7 @@ func (s *expertSlots) load(need []int32) {
 		panic(fmt.Sprintf("Inkling2 expert cache: %v", err))
 	}
 	c.events.loaded(missing, fetched, wait)
+	c.visitLoaded(wait, fetched)
 	installStart := time.Now()
 	defer func() { c.addInstall(time.Since(installStart)) }()
 	// Nothing queued may still read the bank, or the writes would copy it.
@@ -488,12 +561,20 @@ func slotPart(view []byte, slot int, stride int64) []byte {
 // experts are copied there, with no staging buffer and no MLX update. The
 // bytes are the same as the slice updates write.
 func (s *expertSlots) loadDirect(missing, victims []int, views [expertParts][]byte) {
+	s.loadDirectWith(missing, victims, views, true)
+}
+
+// loadDirectWith is loadDirect; waitIdle false skips waiting for the bank to go
+// idle (overlapped visits, whose queued routes never read a victim slot).
+func (s *expertSlots) loadDirectWith(missing, victims []int, views [expertParts][]byte, waitIdle bool) {
 	c := s.cache
 	start := time.Now()
-	if !s.idle() {
-		mlx.Eval(s.marker)
+	if waitIdle {
+		if !s.idle() {
+			mlx.Eval(s.marker)
+		}
+		mlx.DefaultStream().Synchronize()
 	}
-	mlx.DefaultStream().Synchronize()
 	tensors := c.store.layers[s.layer].tensors()
 	dsts := make([][expertParts][]byte, len(missing))
 	for i := range missing {
@@ -508,6 +589,7 @@ func (s *expertSlots) loadDirect(missing, victims []int, views [expertParts][]by
 		panic(fmt.Sprintf("Inkling2 expert cache: %v", err))
 	}
 	c.events.loaded(missing, fetched, wait)
+	c.visitLoaded(wait, fetched)
 	for i, e := range missing {
 		s.adopt(victims[i], e)
 	}

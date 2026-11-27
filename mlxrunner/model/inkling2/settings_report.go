@@ -204,6 +204,11 @@ func Settings(params map[string]any) []api.InklingSetting {
 		ds = "off"
 	}
 	expert(ex, envDirectSlots, ds, "on", "write read experts straight into the slot banks (same bytes, fewer copies)").Unused = noCache
+	ov := "on"
+	if !cfg.Overlap {
+		ov = "off"
+	}
+	expert(ex, envOverlap, ov, "on", "run a visit's resident experts on the GPU while its missing ones are read (same result)").Unused = noCache
 	emb, embErr := embedFromSSD()
 	embVal := "ssd"
 	if !emb {

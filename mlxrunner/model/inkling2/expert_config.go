@@ -40,6 +40,7 @@ const (
 	envPrefetchMB       = "OLLAMA_INKLING_PREFETCH_MB"
 	envPrefetchCooc     = "OLLAMA_INKLING_PREFETCH_COOC"
 	envDirectSlots      = "OLLAMA_INKLING_DIRECT_SLOTS"
+	envOverlap          = "OLLAMA_INKLING_OVERLAP"
 
 	// expertModeParameter is the Modelfile parameter (PARAMETER expert_mode
 	// exact|fast) read from the model's params layer at load.
@@ -119,6 +120,10 @@ type expertCacheConfig struct {
 	// memory (expert_slots.go loadDirect) instead of through a staging buffer
 	// and an MLX slice update. Same bytes; on by default.
 	DirectSlots bool
+	// Overlap queues a decode visit's resident routes before its SSD reads
+	// finish (expert_slots.go overlapped). Same result; on by default; needs
+	// DirectSlots.
+	Overlap bool
 }
 
 type fastPolicy int
@@ -152,7 +157,7 @@ func (p fastPolicy) String() string {
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 4, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true, Overlap: true}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):
@@ -309,6 +314,15 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 		cfg.DirectSlots = false
 	default:
 		return cfg, false, fmt.Errorf("%s=%q: want on or off", envDirectSlots, v)
+	}
+	switch v := os.Getenv(envOverlap); v {
+	case "":
+	case "1", "on", "true":
+		cfg.Overlap = true
+	case "0", "off", "false":
+		cfg.Overlap = false
+	default:
+		return cfg, false, fmt.Errorf("%s=%q: want on or off", envOverlap, v)
 	}
 	cfg.Prefetch.NSet = os.Getenv(envPrefetchN) != ""
 	return cfg, cfg.BudgetBytes > 0, nil
