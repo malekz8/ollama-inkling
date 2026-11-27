@@ -58,6 +58,26 @@ func attnShortFromEnv() (bool, error) {
 	}
 }
 
+// envNVFP4QMV runs every small decode gather (at most 32 routes) of the NVFP4
+// experts through the custom gather QMV kernel, not only 4-row verifies.
+const envNVFP4QMV = "OLLAMA_INKLING_NVFP4_QMV"
+
+var nvfp4SmallQMV = func() bool {
+	on, _ := nvfp4QMVFromEnv()
+	return on
+}()
+
+func nvfp4QMVFromEnv() (bool, error) {
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv(envNVFP4QMV))); v {
+	case "", "off", "0", "false":
+		return false, nil
+	case "on", "1", "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s=%q: want on or off", envNVFP4QMV, v)
+	}
+}
+
 func fuseFromEnv() (bool, error) {
 	switch v := strings.ToLower(strings.TrimSpace(os.Getenv(envFuse))); v {
 	case "", "on", "1", "true":

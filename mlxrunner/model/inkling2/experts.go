@@ -75,7 +75,7 @@ func (e expertBank) nvfp4Inner(x, indices, inputRows *mlx.Array, grouped bool) (
 		values = mlx.Take(values, inputRows, 0)
 		activationMax = mlx.Take(activationMax, inputRows, 0)
 	}
-	if !grouped && inputRows == nil && indices.Dim(0) == 4 {
+	if !grouped && ((inputRows == nil && indices.Dim(0) == 4) || (nvfp4SmallQMV && indices.Dim(0)*indices.Dim(1) <= 32)) {
 		if result := mlx.GatherNVFP4QMV(values, e.Weight, e.BlockScales, indices); result != nil {
 			return result, activationMax
 		}

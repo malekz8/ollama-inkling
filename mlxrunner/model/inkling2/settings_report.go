@@ -272,6 +272,11 @@ func Settings(params map[string]any) []api.InklingSetting {
 	if fuseErr != nil {
 		fz.Value, fz.Error = os.Getenv(envFuse), fuseErr.Error()
 	}
+	nq, nqErr := nvfp4QMVFromEnv()
+	nqs := add("kernels", envNVFP4QMV, onOff(nq), "off", "custom NVFP4 gather QMV for every small decode gather (not only 4-row verifies)")
+	if nqErr != nil {
+		nqs.Value, nqs.Error = os.Getenv(envNVFP4QMV), nqErr.Error()
+	}
 	as, asErr := attnShortFromEnv()
 	at := add("kernels", envAttnShort, onOff(as), "on", "fused relative attention for local windows and short histories too (bit-identical with the FP32 query)")
 	if asErr != nil {
