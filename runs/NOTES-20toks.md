@@ -223,3 +223,12 @@ The settings differ only on gsm8k/87: B and base hit the cap there, while A fini
    - 4-bit attention projections or head (lossy, KLD-gate them);
    - a budget that follows free RAM.
    Not worth building: a new slot split (`runs/slot_alloc.py`: within 1%) and a v0 embedding prefetch (≤ ~1 ms).
+
+## 11. Service reinstalled with A + auto (2026-11-27, user: "Yes, reinstall")
+
+- **Installed:** `031c5fa` via `BUDGET_MB=auto VISITS=v0-5=0.16+v42-47=0.12 TILE=1 zsh install/install.sh`. The installer kept ctx 32768 and tiered KV.
+- **Backup:** `~/.local/ollama-inkling-eeb9625.bak`, which includes the old plist.
+- **Live settings** (`/api/inkling/settings`): auto budget, the taus, tile 1, OVERLAP on, chunked reads with 8 readers, ATTN_SHORT on, DRAFT_TAU 0.15.
+- **Sanity chat:** correct answer, 17.7 tok/s cold. The runner loaded with `budget_mb=3564`; Chrome was closed and other apps were open.
+- **Chat bench on 11435** (`runs/chat_bench.py`, drafter on): **16.9 tok/s at effort none (median 16.5), 19.6 at effort high (median 20.2)**, single prompts 15-21. That compares with 10.7 / 11.2 on 11-23.
+- **To roll back:** `launchctl bootout gui/$UID/com.locallama.ollama-inkling`, copy the backup's `bin` and `lib` back to `~/.local/ollama-inkling` and its plist to `~/Library/LaunchAgents`, then `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.locallama.ollama-inkling.plist`.
