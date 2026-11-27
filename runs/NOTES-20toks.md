@@ -124,6 +124,57 @@ Raising the prelude cuts fetches 11-16% while ppl improves (KLD rises at 0.16). 
   - it takes reclaimable memory minus 2.5 GB for the rest of the model, 2 GB margin, pool and MLX cache.
 - **Route-trace what-if:** 78 fetches/token at 2000 MB, 61 at 2750, 48 at 3500, 36 at 4500, 27 at 5500.
 
+## 8. Prefetch depth and width, verify A/B, 1-row decode tile
+
+**Prefetch** (2 GB, prelude/coda stack):
+
+| setting | ms/t | recall | MB read/t |
+|---|---|---|---|
+| router:4:1 (default) | 101.3 | 0.47 | ~300 |
+| router:4:2 | 105.4 | 0.55 | 391 |
+| router:8:1 | 108.8 | 0.74 | 498 |
+| router:8:2 | 115.0 | 0.79 | 640 |
+
+The SSD is bandwidth-bound now. Extra guesses compete with needed reads, so the default stays.
+
+**Verify A/B:**
+- With OVERLAP on and off, the verify KLD is identical (no bug).
+- With every switch from today off, the verify KLD is identical too: 247 ms per verify, against 193 with them on.
+
+**`OLLAMA_INKLING_DECODE_TILE=1`** (`455e868`): single-row decode projections run unpadded.
+- Probe: in_proj 0.32 → 0.245 ms per visit.
+- A merged in_proj matmul is not bitwise on the 8-row tile and adds nothing at one row.
+
+| 1-row tile | ms/t | KLD | ppl |
+|---|---|---|---|
+| 2 GB, weight:0.08 | 110.8 → 104.1 | 0.0165 → 0.0134 | +1.13% → +0.98% |
+| 2 GB, prelude/coda stack | 101.3 → 95.5 | 0.0251 → 0.0244 | +1.05% → +2.08% |
+| 5 GB, weight:0.08 | 84.5 | 0.0131 | +0.92% |
+| 5 GB, prelude/coda stack | 74.8 | 0.0195 | +2.68% |
+| 5 GB, core 0.1 + prelude/coda | 76.5 | 0.0216 | +2.34% |
+| 5 GB, core 0.12 + prelude 0.2 + coda 0.12 | 73.3 | 0.0255 | +2.43% |
+
+ppl vs exact moves against KLD in these rows: it is the noisier of the two here.
+
+## 9. Real chat through a scratch server (`runs/chat_bench.py`)
+
+- **Setup:** drafter on (`oq4e-mtp`), greedy, 4 synthetic prompts, 400 tokens. tok/s is the server's `eval_count / eval_duration`.
+- **Conditions:** Chrome closed, context 8192. "Fast" = prelude/coda taus + 1-row tile.
+
+| setting | effort none | effort high |
+|---|---|---|
+| 11-23 service (2,750 MB) | 10.7 | 11.2 |
+| fast, 2000 MB | 15.2 | 16.0 |
+| fast, 4000 MB | 16.8 | 18.6 |
+| fast, auto (picked 5000 MB) | **19.3** | **19.5** |
+| fast, auto, DRAFT_TAU 0.1 | 16.8 (cold cache) | 20.0 |
+| same, warm repeat | 17.8 | 18.9 |
+
+- Single prompts reach 21-25 tok/s.
+- The LRU-explanation prompt stays at 13-18 because acceptance is low.
+- Run-to-run spread is about ±1.5 tok/s.
+- Drafter at 4 GB: acceptance 0.4-0.75, ~3-4 drafts and ~2.6 tokens per round.
+
 ## Where it stopped (2026-11-27, user: "wrap it up and pause safely")
 
 **State:**
