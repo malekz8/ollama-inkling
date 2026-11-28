@@ -20,8 +20,9 @@ type selfAttention struct {
 	rmsEpsilon                float32
 	qkClip, relativeClip      float32
 	logFloor, logAlpha        float32
-	// lora is the layer's runtime adapter side path (lora.go), nil without one.
-	lora *attentionLoRA
+	// LoRA is the layer's runtime adapter side path (lora.go), nil without one.
+	// Exported so mlx.Collect keeps its arrays past the load scope.
+	LoRA *attentionLoRA
 }
 
 func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch, kvCache, keyCache, valueCache cache.Layer) *mlx.Array {
@@ -31,7 +32,7 @@ func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch
 		{a.Query, qInput}, {a.Relative, qInput}, {a.Sink, qInput}, {a.Gate, qInput},
 		{a.Key, kInput}, {a.KeyConv.Dynamic, kInput}, {a.Value, vInput}, {a.ValueConv.Dynamic, vInput},
 	})
-	a.lora.applyInputs(p, qInput, kInput, vInput, b)
+	a.LoRA.applyInputs(p, qInput, kInput, vInput, b)
 	q := p[0].Reshape(rows, tokens, a.heads, a.headDim)
 	k := a.KeyConv.forwardProjected(p[4], p[5], b, keyCache).Reshape(rows, tokens, a.kvHeads, a.headDim)
 	v := a.ValueConv.forwardProjected(p[6], p[7], b, valueCache).Reshape(rows, tokens, a.kvHeads, a.headDim)
@@ -65,7 +66,7 @@ func (a selfAttention) forward(qInput, kInput, vInput *mlx.Array, b *batch.Batch
 	} else {
 		gated = gateAttention(attended, gate, qInput.DType())
 	}
-	return a.lora.applyOutput(projectTarget(a.Output, gated), gated, b)
+	return a.LoRA.applyOutput(projectTarget(a.Output, gated), gated, b)
 }
 
 func gateAttention(value, gate *mlx.Array, dtype mlx.DType) *mlx.Array {

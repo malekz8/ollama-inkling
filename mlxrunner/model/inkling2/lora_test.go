@@ -194,6 +194,25 @@ func TestLoRAMixedRows(t *testing.T) {
 	})
 }
 
+// The runner keeps loaded arrays alive through mlx.Collect, which walks only
+// exported fields: every adapter array must be reachable that way.
+func TestLoRAArraysSurviveTheLoadScope(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			c := tinyOQConfig()
+			m := loadTiny(t, c, tinyPublisherTensors(c, 1, 0.15))
+			before := len(mlx.Collect(m))
+			if err := m.attachLoRA("pi", tinyLoRA(c, 4, 7, 0.2), 8); err != nil {
+				t.Fatal(err)
+			}
+			// 4 pairs (8 arrays) per layer plus the fused q/k/v A per layer.
+			if got, want := len(mlx.Collect(m))-before, c.NumLayers*9; got != want {
+				t.Fatalf("mlx.Collect sees %d adapter arrays, want %d", got, want)
+			}
+		})
+	})
+}
+
 func TestLoRAShapeMismatchRejected(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {

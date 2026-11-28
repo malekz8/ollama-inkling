@@ -255,7 +255,7 @@ func (m *targetModel) attachLoRA(name string, tensors map[string]loraTensor, alp
 				return []*mlx.Array{mlx.Contiguous(mlx.Concatenate([]*mlx.Array{l.Query.A, l.Key.A, l.Value.A}, 1), false)}
 			})[0]
 		}
-		a.lora = l
+		a.LoRA = l
 	}
 	if used != len(tensors) {
 		return fmt.Errorf("adapter has %d tensors, %d match Inkling2 attention projections", len(tensors), used)
