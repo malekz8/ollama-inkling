@@ -408,7 +408,7 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 		_, slot.cache.alignPrefill = s.r.Model.(snapshotAlignedPrefill)
 		slot.cache.limitBytes = s.r.snapshotLimit()
 		if s.r.spec != nil {
-			slot.speculation = newSpeculation(s.r, slot.id, s.r.spec.draft, targets, draft)
+			slot.speculation = newSlotSpeculation(s.r, slot.id, s.r.spec.draft, targets, draft)
 			slot.cache.draftLookahead = s.r.cache.draftLookahead
 		}
 		s.slots[best] = slot

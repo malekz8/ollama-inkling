@@ -233,7 +233,7 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		if tb, ok := m.(interface{ ThinkBias() *sample.ThinkBias }); ok {
 			r.Sampler.SetThinkBias(tb.ThinkBias())
 		}
-		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
+		r.spec = newSlotSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
 		var capacity int
 		if r.parallel <= 0 && mlx.MetalIsAvailable() {
 			capacity = parallelContextLength(r.contextLength, r.parallelContext)
