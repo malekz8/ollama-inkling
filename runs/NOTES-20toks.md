@@ -281,3 +281,22 @@ The settings differ only on gsm8k/87: B and base hit the cap there, while A fini
 - **GSM8K-30** (1,500 cap, 3070 stack, lenient 0.1): **29/30**, above the bar (base 28/30). The lenient 0.25 run was stopped at 7/7 because 0.1 had already passed.
 - **RAM:** with Chrome open, reclaimable read 7.3-9.0 GB depending on tabs, so auto picks about 2.3-3.8 GB with the smaller cache and pool.
 - **Bench bugs fixed:** zsh `${adapter:+--adapter $adapter}` passed one word, so the first Pi run failed at argument parsing.
+
+## Where round 2 stopped (2026-11-27 night, user: "wrap it up soon")
+
+**State:**
+- Fork at HEAD on `inkling-ssd`, tree clean. Nothing of ours is running.
+- **The service is still `46016e4` without the round-2 settings.** It needs the user's OK to reinstall.
+- The lenient 0.05 bench was stopped at 4/16 runs, and its partial rows are dropped.
+
+**Proposed install** (bench winner, GSM8K 29/30):
+`go build -o ollama . && LENIENT=0.1 MLXCACHE=256 PREFETCH_MB=64 QMV=on zsh install/install.sh`. It keeps BUDGET_MB=auto, VISITS, TILE=1, LORA=pi, ctx 32768 and tiered KV. Back up first: `cp -R ~/.local/ollama-inkling ~/.local/ollama-inkling-46016e4.bak` (with the plist).
+
+**What it means for the service:**
+- auto then subtracts the smaller cache and pool, so it hands those MB to expert slots.
+- Expected with Chrome open: ~18.5 tok/s at the 2,000 MB floor; ~19.6-19.9 at a 2,750-equivalent budget, which a lightly loaded Chrome allows.
+
+**Not done:**
+- lenient 0.05 (and its GSM8K);
+- an auto floor of 2,750 (the user said "measure both, decide later");
+- a service bench after a reinstall.
