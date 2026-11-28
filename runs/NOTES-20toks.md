@@ -300,3 +300,13 @@ The settings differ only on gsm8k/87: B and base hit the cap there, while A fini
 - lenient 0.05 (and its GSM8K);
 - an auto floor of 2,750 (the user said "measure both, decide later");
 - a service bench after a reinstall.
+
+## 13. Service reinstalled with the round-2 stack (2026-11-27 night, user: "Yes, reinstall")
+
+- **Installed:** `87dd2f0` via `LENIENT=0.1 MLXCACHE=256 PREFETCH_MB=64 QMV=on zsh install/install.sh`. It kept auto, VISITS, TILE=1, LORA=pi, ctx 32768 and tiered KV.
+- **Backup:** `~/.local/ollama-inkling-46016e4.bak` (with the plist).
+- **Live settings checked:** cache 256, pool 64, QMV on, tile 1, the taus; lenient 0.1 is in the plist.
+- **Sanity chat:** correct, no errors.
+- **Service bench** (4 prompts, greedy): 15.9 tok/s (none), 16.3 (high); acceptance 0.58, 3.9 tokens/round.
+  - Chrome was open and memory pressure was at WARNING, so auto loaded at its **2000 MB floor**. The freed 320 MB did not reach the slots (the scratch 2320 MB runs gave 18.5), and the pressure itself costs speed.
+- **Open decision (the user's):** raise the auto floor to 2320 (the old 2000 floor's footprint, since cache and pool shrank by 320 MB) or 2750: `BUDGET_MB=auto:2320-5000 zsh install/install.sh`.
