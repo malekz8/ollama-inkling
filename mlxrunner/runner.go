@@ -36,6 +36,9 @@ type request struct {
 	Tokens      []int32
 	MediaItems  []mediaItem
 	Layout      any // opaque PrepareMedia layout state, stamped on every batch
+	// KeySalt namespaces the request's prefix-cache keys (an adapter's
+	// state never matches plain state); 0 for plain requests.
+	KeySalt uint32
 	SamplerOpts sample.Options
 	Grammar     *grammarCompilation
 }

@@ -58,6 +58,8 @@ type targetModel struct {
 	CompactOutput *mlx.Array
 	fp32Output    bool
 	Layers        []decoderLayer
+	// adapters are the runtime LoRA adapters (lora.go), empty without any.
+	adapters []loadedAdapter
 }
 
 type decoderLayer struct {

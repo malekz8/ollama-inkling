@@ -80,6 +80,7 @@ type cacheSession struct {
 	cache     *prefixCache
 	inputs    []int32
 	effInputs []uint32 // inputs' key alphabet, media folds applied
+	salt      uint32   // adapter key salt applied to every key token, 0 for none
 	items     []mediaItem
 	outputs   []int32
 	prefill   prefillPlan
@@ -111,18 +112,23 @@ func (c *prefixCache) ensureRoot() {
 // matching cache or creates new caches if none match. Peers belong to the same
 // runner and request kind, with identical cache layouts and draft lookahead.
 func (c *prefixCache) begin(inputs []int32, items []mediaItem, peers ...*prefixCache) *cacheSession {
-	return c.beginAt(inputs, items, max(0, len(inputs)-1), peers...)
+	return c.beginAt(inputs, items, 0, max(0, len(inputs)-1), peers...)
+}
+
+// beginSalted is begin for a request whose keys carry an adapter salt.
+func (c *prefixCache) beginSalted(inputs []int32, items []mediaItem, salt uint32, peers ...*prefixCache) *cacheSession {
+	return c.beginAt(inputs, items, salt, max(0, len(inputs)-1), peers...)
 }
 
 // Scoring retains backbone outputs, so an exact hit needs no decode seed.
 func (c *prefixCache) beginScore(inputs []int32, items []mediaItem, peers ...*prefixCache) *cacheSession {
-	return c.beginAt(inputs, items, len(inputs), peers...)
+	return c.beginAt(inputs, items, 0, len(inputs), peers...)
 }
 
-func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, peers ...*prefixCache) *cacheSession {
+func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, salt uint32, maxReuse int, peers ...*prefixCache) *cacheSession {
 	c.ensureRoot()
 
-	effInputs := effectiveKeyTokens(inputs, items)
+	effInputs := saltedKeyTokens(inputs, items, salt)
 	plan := c.prefillPlan(len(inputs), items)
 	keys := plan.tag(c.key(effInputs))
 	matchPath, matched := findBestMatch(c.root, keys)
@@ -182,6 +188,7 @@ func (c *prefixCache) beginAt(inputs []int32, items []mediaItem, maxReuse int, p
 		cache:     c,
 		inputs:    inputs,
 		effInputs: effInputs,
+		salt:      salt,
 		items:     items,
 		prefill:   plan,
 		caches:    c.caches,
@@ -219,6 +226,12 @@ func insideAtomicItem(items []mediaItem, offset int) *mediaItem {
 // outside media expansions, the item's fold value across each expansion's
 // whole range.
 func effectiveKeyTokens(tokens []int32, items []mediaItem) []uint32 {
+	return saltedKeyTokens(tokens, items, 0)
+}
+
+// saltedKeyTokens is effectiveKeyTokens with an adapter salt XORed into every
+// key token; the salt's top bit lies outside every token id.
+func saltedKeyTokens(tokens []int32, items []mediaItem, salt uint32) []uint32 {
 	eff := make([]uint32, len(tokens))
 	for i, t := range tokens {
 		eff[i] = uint32(t)
@@ -226,6 +239,11 @@ func effectiveKeyTokens(tokens []int32, items []mediaItem) []uint32 {
 	for _, item := range items {
 		for i := item.pos; i < item.pos+item.length; i++ {
 			eff[i] = item.fold
+		}
+	}
+	if salt != 0 {
+		for i := range eff {
+			eff[i] ^= salt
 		}
 	}
 	return eff
@@ -281,7 +299,7 @@ func (s *cacheSession) storedKeys() []trieKey {
 		eff = make([]uint32, 0, len(s.effInputs)+len(s.outputs))
 		eff = append(eff, s.effInputs...)
 		for _, t := range s.outputs {
-			eff = append(eff, uint32(t))
+			eff = append(eff, uint32(t)^s.salt)
 		}
 	}
 	return s.prefill.tag(s.cache.key(eff))

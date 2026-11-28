@@ -366,7 +366,7 @@ func (s *batchScheduler) selectSlot(pending queuedRequest) int {
 	var keys []uint32
 	req, generation := pending.(request)
 	if generation {
-		keys = effectiveKeyTokens(req.Tokens, req.MediaItems)
+		keys = saltedKeyTokens(req.Tokens, req.MediaItems, req.KeySalt)
 	}
 	best, bestMatch := -1, -1
 	for i, slot := range s.slots {
@@ -420,7 +420,7 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 			peers = append(peers, other.cache)
 		}
 	}
-	req.session = slot.cache.begin(request.Tokens, request.MediaItems, peers...)
+	req.session = slot.cache.beginSalted(request.Tokens, request.MediaItems, request.KeySalt, peers...)
 	req.media = s.r.openMedia(request)
 	req.spec = slot.speculation.open(request, req.media.rowLayout())
 	req.prefill = s.r.newPrefill(req.session, req.spec, req.media)

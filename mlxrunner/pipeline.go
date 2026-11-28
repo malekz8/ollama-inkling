@@ -165,6 +165,21 @@ func (r *Runner) Prepare(request *request) (err error) {
 		return errors.New("empty prompt")
 	}
 
+	if name := request.Options.Adapter; name != "" {
+		am, ok := r.Model.(adapterModel)
+		if !ok {
+			return fmt.Errorf("this model does not support adapters (requested %q)", name)
+		}
+		if request.Layout != nil {
+			return fmt.Errorf("adapter %q cannot be combined with media input", name)
+		}
+		layout, salt, err := am.AdapterLayout(name)
+		if err != nil {
+			return err
+		}
+		request.Layout, request.KeySalt = layout, salt
+	}
+
 	if len(tokens) >= r.contextLength {
 		return fmt.Errorf("input length (%d tokens) exceeds the model's maximum context length (%d tokens)", len(tokens), r.contextLength)
 	}
@@ -180,6 +195,13 @@ func (r *Runner) Prepare(request *request) (err error) {
 	request.Tokens = tokens
 	request.MediaItems = items
 	return nil
+}
+
+// adapterModel is implemented by models with runtime adapters: the layout
+// stamps the adapter on every batch row, the salt keeps its prefix-cache
+// state apart from plain requests'.
+type adapterModel interface {
+	AdapterLayout(name string) (layout any, salt uint32, err error)
 }
 
 // The initial cache and draft state use slot zero.

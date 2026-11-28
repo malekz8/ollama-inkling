@@ -19,6 +19,7 @@ func (m *targetModel) LoadWeights(tensors map[string]*mlx.Array) error {
 	}
 	if err == nil {
 		m.hoistNormWeights()
+		err = m.loadLoRAFromEnv()
 	}
 	return err
 }

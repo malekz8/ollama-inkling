@@ -89,16 +89,17 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 func (s *batchScheduler) matchingHistory(incoming queuedRequest, destination int) map[*trieNode]int {
 	var tokens []int32
 	var items []mediaItem
+	var salt uint32
 	score := false
 	switch req := incoming.(type) {
 	case request:
-		tokens, items = req.Tokens, req.MediaItems
+		tokens, items, salt = req.Tokens, req.MediaItems, req.KeySalt
 	case *evaluationRequest:
 		tokens, items, score = req.tokens, req.items, true
 	default:
 		return nil
 	}
-	keys := effectiveKeyTokens(tokens, items)
+	keys := saltedKeyTokens(tokens, items, salt)
 	maxReuse := len(tokens)
 	if !score {
 		maxReuse = max(0, maxReuse-1) // Generation needs a decode seed.

@@ -546,8 +546,13 @@ type requestResult struct {
 // a user snapshot is requested at that offset during prefill.
 func simulateRequest(t *testing.T, pc *prefixCache, inputs, generated []int32, userSnapshotAt ...int) requestResult {
 	t.Helper()
+	return simulateSaltedRequest(t, pc, inputs, generated, 0, userSnapshotAt...)
+}
 
-	session := pc.begin(inputs, nil)
+func simulateSaltedRequest(t *testing.T, pc *prefixCache, inputs, generated []int32, salt uint32, userSnapshotAt ...int) requestResult {
+	t.Helper()
+
+	session := pc.beginSalted(inputs, nil, salt)
 	var snapshotOffsets []int
 	for _, at := range userSnapshotAt {
 		if at > 0 {

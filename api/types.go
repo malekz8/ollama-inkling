@@ -735,6 +735,11 @@ type Options struct {
 	// "exact" or "threshold". It is read from the model's Modelfile parameters when the model
 	// loads; a per-request value has no effect.
 	ExpertMode string `json:"expert_mode,omitempty"`
+
+	// Adapter names a runtime LoRA adapter the model loaded at start
+	// (Inkling-2: OLLAMA_INKLING_LORA=name=path) to apply to this request.
+	// Empty runs the published weights alone.
+	Adapter string `json:"adapter,omitempty"`
 }
 
 // Runner options which must be set when the model is loaded into memory
