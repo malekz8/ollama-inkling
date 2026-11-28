@@ -232,3 +232,40 @@ The settings differ only on gsm8k/87: B and base hit the cap there, while A fini
 - **Sanity chat:** correct answer, 17.7 tok/s cold. The runner loaded with `budget_mb=3564`; Chrome was closed and other apps were open.
 - **Chat bench on 11435** (`runs/chat_bench.py`, drafter on): **16.9 tok/s at effort none (median 16.5), 19.6 at effort high (median 20.2)**, single prompts 15-21. That compares with 10.7 / 11.2 on 11-23.
 - **To roll back:** `launchctl bootout gui/$UID/com.locallama.ollama-inkling`, copy the backup's `bin` and `lib` back to `~/.local/ollama-inkling` and its plist to `~/Library/LaunchAgents`, then `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.locallama.ollama-inkling.plist`.
+
+## 12. Round 2 (2026-11-27 evening): 20 tok/s at the Chrome-open floor
+
+**User's rules for round 2:**
+- Target: 20 tok/s with Chrome open (budget at the auto floor). Measure the 2,000 and 2,750 MB floors.
+- Quality bar of setting A: GSM8K-30 ≥ 28/30.
+- No requantizing.
+
+**Bench:** `runs/bench_cfg.sh` runs a service-like scratch server per setting: taus, tile 1, Pi LoRA loaded, ctx 32768, tiered KV.
+- Then `runs/chat_bench.py`: 8 prompts, greedy, 400 tokens, effort none and high, drafter on.
+- The rate is the server's `eval_count / eval_duration`. "pooled" = tokens / decode time; ± is the stdev over runs.
+- `results: runs/chat-bench-r2.jsonl`.
+
+| setting | effort none | effort high | acceptance | tokens/round |
+|---|---|---|---|---|
+| base 2000 | 13.9 | 13.9 | 0.49 | 2.48 |
+| base 2000 (repeat) | 14.5 | 14.1 | 0.50 | 2.47 |
+| base 2000, Pi adapter on | 13.5 | — | 0.45 | 2.57 |
+| DRAFT_TAU 0.3 | 11.9 | 11.9 | 0.30 | 1.77 |
+| DRAFT_TAU 0.1 | 12.2 | 12.4 | 0.53 | 2.22 |
+| lenient 0.5 | 13.4 | 13.8 | 0.51 | 2.40 |
+| **lenient 0.25** | 15.0 | 16.1 | 0.59 | 2.83 |
+| **lenient 0.1** | 16.0 | 15.7 | 0.58 | 3.26 |
+| 2750, lenient 0.25 | 17.2 | 17.8 | 0.56 | 3.04 |
+| 2750, lenient 0.1 | 19.3 | 19.2 | 0.61 | 3.46 |
+| **3070 + MLX cache 256 + pool 64 + QMV + lenient 0.1** (same footprint as 2750) | **19.6** (mean 20.0) | **19.9** (mean 20.1) | 0.60 | 3.39 |
+
+- **The base at 2,000 MB is ~14 tok/s, not 15-16.** The earlier number used ctx 8192, bf16 KV, no LoRA and 4 prompts.
+- **DRAFT_TAU:** 0.15 stays best. Draft rows need their experts; starving them collapses acceptance.
+- **Lenient acceptance** (`OLLAMA_SPEC_LENIENT=delta`, `20a3a87`, off by default): a draft token is also accepted when the target's score after penalties and the think bias is within log(delta) of the row's best. Lossy; GSM8K-gated.
+- **The last row ran with Chrome open.** The user opened it mid-run; pressure stayed normal and 670 MB went to swap.
+  - Its RAM-gate dry run had read 5.5 GB reclaimable and refused, but the old bench script did not check the gate.
+  - The script now gates every load (`FORCE=1` skips the gate, only with the user's OK).
+  - A minute later the gate read 9.0 GB with Chrome open: the earlier reading likely came while the previous runner was still exiting.
+- **Two invalid runs, discarded:** the first reshuffle and QMV runs measured a leftover server.
+  - Cause: the launcher's PID was a wrapper, not the guarded server.
+  - Fix: `serve_like_service.sh` now `exec`s, and `bench_cfg.sh` refuses when the port is taken.

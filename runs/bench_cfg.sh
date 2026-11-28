@@ -8,6 +8,13 @@ main() {
   cd "$here/.."
   local budget=$1 label=$2 extra=$3 efforts=${4:-none,high} adapter=${5:-} temp=${6:-0}
   local log=runs/serve-r2-$label.log
+  # RAM gate (inkling-kld's: footprint + margin must fit what can be reclaimed);
+  # GATE_MARGIN_GB (default 2.5) is the margin, FORCE=1 skips it (only with the user's OK).
+  if [[ "${FORCE:-0}" != 1 ]] && ! ./runs/inkling-kld -dry-run -text runs/eval_text.txt -budget-mb $budget \
+      -chunk-scratch-mb 128 -margin-gb ${GATE_MARGIN_GB:-2.5} -policies weight:0.08 -ref runs/kld-oq4e/ref.bin \
+      -out "$TMPDIR/kdry" >/dev/null 2>&1; then
+    echo "RAM gate refused $label at $budget MB; not starting" >&2; return 1
+  fi
   if curl -s -m 1 127.0.0.1:11502/api/version >/dev/null; then
     echo "port 11502 is already serving; not starting $label" >&2; return 1
   fi
