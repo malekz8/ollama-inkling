@@ -310,3 +310,5 @@ The settings differ only on gsm8k/87: B and base hit the cap there, while A fini
 - **Service bench** (4 prompts, greedy): 15.9 tok/s (none), 16.3 (high); acceptance 0.58, 3.9 tokens/round.
   - Chrome was open and memory pressure was at WARNING, so auto loaded at its **2000 MB floor**. The freed 320 MB did not reach the slots (the scratch 2320 MB runs gave 18.5), and the pressure itself costs speed.
 - **Open decision (the user's):** raise the auto floor to 2320 (the old 2000 floor's footprint, since cache and pool shrank by 320 MB) or 2750: `BUDGET_MB=auto:2320-5000 zsh install/install.sh`.
+- **Floor raised (user's choice):** reinstalled with `BUDGET_MB=auto:2320-5000`. The first load picked 2743 MB. Sanity chat correct, 16.1 tok/s on a short reply.
+- **The user's `inkling` shortcut** (`~/.zshrc`, backup `~/.zshrc.bak-inkling`): `ollama run --verbose inkling2-mini:oq4e-mtp` on 127.0.0.1:11435, so timings show after every reply.
