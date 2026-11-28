@@ -543,6 +543,11 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			targetDist := r.Sampler.Distribution(slot, rowLogits, round.candidates.tokens)
 			draftDist := round.candidates.dist
 			v.acceptedMask = r.sampleAcceptedMask(slot, targetDist.SliceRows(0, draftCount), draftDist, round.candidates.tokens)
+			if !v.constrained {
+				if lenient := r.lenientMask(slot, rowLogits, round.candidates.tokens, draftCount); lenient != nil {
+					v.acceptedMask = mlx.Maximum(v.acceptedMask, lenient.Reshape(v.acceptedMask.Dims()...))
+				}
+			}
 			v.residualTokens = r.Sampler.SampleDistribution(slot, targetDist.SliceRows(0, draftCount).ResidualAgainst(draftDist))
 			v.bonusToken = r.sampleTokenAt(slot, targetDist, draftCount)
 			arrays = append(arrays, v.acceptedMask, v.residualTokens, v.bonusToken)
