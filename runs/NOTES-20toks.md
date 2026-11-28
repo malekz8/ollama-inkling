@@ -269,3 +269,15 @@ The settings differ only on gsm8k/87: B and base hit the cap there, while A fini
 - **Two invalid runs, discarded:** the first reshuffle and QMV runs measured a leftover server.
   - Cause: the launcher's PID was a wrapper, not the guarded server.
   - Fix: `serve_like_service.sh` now `exec`s, and `bench_cfg.sh` refuses when the port is taken.
+
+**More round-2 results** (Chrome open unless noted; "stack" = MLX cache 256 + pool 64 + QMV on, with the freed MB added to the expert budget):
+
+| setting | temp | effort none | effort high | Pi (none) | tokens/round |
+|---|---|---|---|---|---|
+| 3070 stack, lenient 0.1 (2750 footprint) | 0 | 19.6 | 19.9 | — | 3.39 |
+| 3070 stack, lenient 0.1 | 0.8 | 18.6 | 18.7 | — | 3.05 |
+| **2320 stack, lenient 0.1 (2000 footprint)** | 0 | **18.5** | **18.4** | **18.6** | 3.23 / 3.53 |
+
+- **GSM8K-30** (1,500 cap, 3070 stack, lenient 0.1): **29/30**, above the bar (base 28/30). The lenient 0.25 run was stopped at 7/7 because 0.1 had already passed.
+- **RAM:** with Chrome open, reclaimable read 7.3-9.0 GB depending on tabs, so auto picks about 2.3-3.8 GB with the smaller cache and pool.
+- **Bench bugs fixed:** zsh `${adapter:+--adapter $adapter}` passed one word, so the first Pi run failed at argument parsing.

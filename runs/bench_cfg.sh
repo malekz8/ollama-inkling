@@ -21,7 +21,7 @@ main() {
   EXTRA="$extra" zsh runs/serve_like_service.sh $budget $log &
   local guard=$!
   for i in {1..60}; do curl -s 127.0.0.1:11502/api/version >/dev/null && break; sleep 1; done
-  python3 -I runs/chat_bench.py --port 11502 --label $label --efforts $efforts ${adapter:+--adapter $adapter} \
+  python3 -I runs/chat_bench.py --port 11502 --label $label --efforts $efforts ${adapter:+--adapter} ${adapter:+$adapter} \
     --temperature $temp --tokens 400 --log $log --out runs/chat-bench-r2.jsonl 2>&1 | grep -E "pooled|drafter"
   grep -c WATCHDOG $log | sed 's/^/watchdog trips: /'
   kill $guard; wait $guard 2>/dev/null
