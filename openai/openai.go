@@ -129,6 +129,8 @@ type ChatCompletionRequest struct {
 	DebugRenderOnly  bool            `json:"_debug_render_only"`
 	// Ollama extension: without it an OpenAI-API client cannot release a model.
 	KeepAlive *api.Duration `json:"keep_alive,omitempty"`
+	// Ollama extension: a runtime adapter the model loaded (options.adapter).
+	Adapter string `json:"adapter,omitempty"`
 }
 
 // Timings reports server-side inference performance metrics.
@@ -777,6 +779,10 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 
 	if r.TopP != nil {
 		options["top_p"] = *r.TopP
+	}
+
+	if r.Adapter != "" {
+		options["adapter"] = r.Adapter
 	}
 
 	var format json.RawMessage

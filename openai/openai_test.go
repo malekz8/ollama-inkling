@@ -1480,3 +1480,25 @@ func TestNonStreamingResponsesOmitTimings(t *testing.T) {
 		t.Errorf("completion unexpectedly contains timings: %s", completion)
 	}
 }
+
+func TestFromChatRequest_Adapter(t *testing.T) {
+	var req ChatCompletionRequest
+	if err := json.Unmarshal([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"adapter":"pi"}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	result, err := FromChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Options["adapter"] != "pi" {
+		t.Fatalf("options = %v, want adapter pi", result.Options)
+	}
+	var opts api.Options
+	if err := opts.FromMap(result.Options); err != nil || opts.Adapter != "pi" {
+		t.Fatalf("FromMap: %v, Adapter %q", err, opts.Adapter)
+	}
+	plain, _ := FromChatRequest(ChatCompletionRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}})
+	if _, ok := plain.Options["adapter"]; ok {
+		t.Fatal("plain request carries an adapter option")
+	}
+}
