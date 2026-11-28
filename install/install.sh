@@ -9,7 +9,8 @@
 # Re-run after rebuilding the fork to update the installed copy. Options (env): PORT=11435 BUDGET_MB=2500
 # (a number or auto[:MIN-MAX]) CTX=32768 KV=tiered WEB=duckduckgo|ollama|off NVFP4=act|weight
 # VISITS=<per-visit taus, e.g. v0-5=0.16+v42-47=0.12> TILE=1|8 (decode projection tile). LORA=name=path
-# (runtime LoRA; requests opt in with options.adapter=name), LORA=off removes it. A re-run keeps the
+# (runtime LoRA; requests opt in with options.adapter=name), LORA=off removes it. LENIENT=<delta> (lenient draft
+# acceptance) MLXCACHE=<MB> (MLX buffer cache cap) PREFETCH_MB=<MB> (prefetch pool) QMV=on. A re-run keeps the
 # installed service's values for the options you do not pass.
 set -euo pipefail
 repo="${0:A:h:h}"
@@ -28,6 +29,10 @@ web="${WEB-$(installed OLLAMA_INKLING_WEB)}"     # web_search/web_fetch backend 
 nvfp4="${NVFP4-$(installed OLLAMA_INKLING_NVFP4)}"   # oQ4e NVFP4 experts: act (default) or weight
 visits="${VISITS-$(installed OLLAMA_INKLING_THRESHOLD_VISITS)}"   # per-visit threshold taus
 tile="${TILE-$(installed OLLAMA_INKLING_DECODE_TILE)}"   # 1: unpadded single-row decode projections
+lenient="${LENIENT-$(installed OLLAMA_SPEC_LENIENT)}"   # lenient draft acceptance delta (off when empty)
+mlxcache="${MLXCACHE-$(installed OLLAMA_INKLING_MLX_CACHE_MB)}"   # MLX buffer cache cap in MB (default 512)
+pfmb="${PREFETCH_MB-$(installed OLLAMA_INKLING_PREFETCH_MB)}"   # prefetch staging pool in MB (default 128)
+qmv="${QMV-$(installed OLLAMA_INKLING_NVFP4_QMV)}"   # on: custom NVFP4 gather QMV (bit-identical)
 lora="${LORA-$(installed OLLAMA_INKLING_LORA)}"   # name=path of a runtime LoRA GGUF (pi=~/models/.../pi-lora-F16.gguf), off = none
 [[ "$lora" == off ]] && lora=""
 
@@ -68,6 +73,10 @@ $([[ -n "$web" ]] && echo "    <key>OLLAMA_INKLING_WEB</key><string>$web</string
 $([[ -n "$nvfp4" ]] && echo "    <key>OLLAMA_INKLING_NVFP4</key><string>$nvfp4</string>")
 $([[ -n "$visits" ]] && echo "    <key>OLLAMA_INKLING_THRESHOLD_VISITS</key><string>$visits</string>")
 $([[ -n "$tile" ]] && echo "    <key>OLLAMA_INKLING_DECODE_TILE</key><string>$tile</string>")
+$([[ -n "$lenient" ]] && echo "    <key>OLLAMA_SPEC_LENIENT</key><string>$lenient</string>")
+$([[ -n "$mlxcache" ]] && echo "    <key>OLLAMA_INKLING_MLX_CACHE_MB</key><string>$mlxcache</string>")
+$([[ -n "$pfmb" ]] && echo "    <key>OLLAMA_INKLING_PREFETCH_MB</key><string>$pfmb</string>")
+$([[ -n "$qmv" ]] && echo "    <key>OLLAMA_INKLING_NVFP4_QMV</key><string>$qmv</string>")
 $([[ -n "$lora" ]] && echo "    <key>OLLAMA_INKLING_LORA</key><string>$lora</string>")
   </dict>
   <key>RunAtLoad</key><true/>
