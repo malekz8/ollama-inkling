@@ -79,23 +79,34 @@ uint first = (threadgroup_position_in_grid.x * (Workers / 32) + simdgroup_index_
 if (Channels % ((Workers / 32) * Outputs) && first >= Channels) return;
 uint expert = experts[route];
 if (expert >= Experts) {
+    // The skip ID marks a route whose weight is zero: its output is zero
+    // and its expert is not read. Other out-of-range IDs produce NaNs.
+    float fill = expert == 0xffffffffu ? 0.0f : NAN;
     if (lane == 0) {
         for (uint out = 0; out < Outputs && first + out < Channels; ++out)
-            result[route * Channels + first + out] = NAN;
+            result[route * Channels + first + out] = fill;
     }
     return;
 }
 // The current route always contributes a bit, including on partial SIMDs.
-uint matching = simd_or(lane < Routes && uint(experts[lane]) == expert ? (1u << lane) : 0u);
-uint routes[4] = {route, 0, 0, 0};
+// Lane i votes for routes i and 32 + i.
+uint low = simd_or(lane < Routes && uint(experts[lane]) == expert ? (1u << lane) : 0u);
+uint high = Routes > 32 ?
+    simd_or(lane + 32 < Routes && uint(experts[lane + 32]) == expert ? (1u << lane) : 0u) : 0u;
+uint routes[8] = {route, 0, 0, 0, 0, 0, 0, 0};
 uint count = 1;
-// The register tile fits up to four routes. Larger runs compute one dot per route.
-if (popcount(matching) <= 4) {
-    if (ctz(matching) != route) return;
-    matching &= matching - 1;
-    while (matching) {
-        routes[count++] = ctz(matching);
-        matching &= matching - 1;
+// The register tile fits up to Tile routes. Larger runs compute one dot per route.
+if (popcount(low) + popcount(high) <= Tile) {
+    uint lead = low ? ctz(low) : 32 + ctz(high);
+    if (lead != route) return;
+    count = 0;
+    while (low) {
+        routes[count++] = ctz(low);
+        low &= low - 1;
+    }
+    while (high) {
+        routes[count++] = 32 + ctz(high);
+        high &= high - 1;
     }
 }
 switch (count) {
@@ -103,6 +114,10 @@ case 1: nvfp4_gather_dot<1, Width, Channels, Outputs, RowStep>(activation, packe
 case 2: nvfp4_gather_dot<2, Width, Channels, Outputs, RowStep>(activation, packed, scales, result, routes, expert, first, lane); break;
 case 3: nvfp4_gather_dot<3, Width, Channels, Outputs, RowStep>(activation, packed, scales, result, routes, expert, first, lane); break;
 case 4: nvfp4_gather_dot<4, Width, Channels, Outputs, RowStep>(activation, packed, scales, result, routes, expert, first, lane); break;
+case 5: if (Tile >= 5) nvfp4_gather_dot<5, Width, Channels, Outputs, RowStep>(activation, packed, scales, result, routes, expert, first, lane); break;
+case 6: if (Tile >= 6) nvfp4_gather_dot<6, Width, Channels, Outputs, RowStep>(activation, packed, scales, result, routes, expert, first, lane); break;
+case 7: if (Tile >= 7) nvfp4_gather_dot<7, Width, Channels, Outputs, RowStep>(activation, packed, scales, result, routes, expert, first, lane); break;
+case 8: if (Tile >= 8) nvfp4_gather_dot<8, Width, Channels, Outputs, RowStep>(activation, packed, scales, result, routes, expert, first, lane); break;
 }
 `,
 	},
@@ -112,15 +127,18 @@ case 4: nvfp4_gather_dot<4, Width, Channels, Outputs, RowStep>(activation, packe
 // matrices. For indices [B,T], x may be [B,1,1,K] (one vector per row) or
 // [B,T,1,K] (one per route). Weights are [E,N,K/8] packed E2M1, with one
 // E4M3FN scale per 16 elements. The FP32 output has shape [B,T,1,N].
-// Up to 32 routes fit in one SIMD ballot. Out-of-range IDs produce NaNs.
-// It returns nil when the device, layout, or native reduction is unsupported.
+// Up to 64 routes fit in two SIMD ballots. Routes to the same expert share
+// its weight reads, up to four per tile (eight with 33 or more routes). The
+// skip ID 0xffffffff (int32 -1) produces zeros without reading an expert;
+// other out-of-range IDs produce NaNs. It returns nil when the device, layout,
+// or native reduction is unsupported.
 func GatherNVFP4QMV(x, weight, scales, indices *Array) *Array {
 	if x == nil || x.NumDims() != 4 || x.DType() != DTypeFloat32 || x.Dim(2) != 1 ||
 		!validNVFP4RouteIndices(indices) || indices.Dim(0) != x.Dim(0) {
 		return nil
 	}
 	rows, topK, width := indices.Dim(0), indices.Dim(1), x.Dim(3)
-	if rows < 1 || topK < 1 || rows > 32/topK ||
+	if rows < 1 || topK < 1 || rows > nvfp4QMVMaxRoutes/topK ||
 		(x.Dim(1) != 1 && x.Dim(1) != topK) || !validNVFP4Bank(width, weight, scales) {
 		return nil
 	}
@@ -135,9 +153,13 @@ func GatherNVFP4QMV(x, weight, scales, indices *Array) *Array {
 	if x.Dim(1) != 1 {
 		routesPerVector, outputs, workers = 1, 4, 128
 	}
+	share := 4
+	if routes > 32 {
+		share = 8
+	}
 	tile := outputs * (workers / 32)
 	groups := 1 + (channels-1)/tile
-	if groups > math.MaxInt32/workers || !UsesM5MatrixKernels() {
+	if groups > math.MaxInt32/workers || !nvfp4QMVDevice() {
 		return nil
 	}
 	result, ok := gatherNVFP4QMV.applyMetal(gpuLaunch{
@@ -149,6 +171,7 @@ func GatherNVFP4QMV(x, weight, scales, indices *Array) *Array {
 			{"RowStep", routesPerVector},
 			{"Outputs", outputs},
 			{"Workers", workers},
+			{"Tile", share},
 		},
 		inputs:      []*Array{x, weight, scales, indices},
 		outputs:     []gpuOutputSpec{{"GatherNVFP4QMV", []int32{int32(rows), int32(topK), 1, int32(channels)}, DTypeFloat32}},
@@ -160,6 +183,19 @@ func GatherNVFP4QMV(x, weight, scales, indices *Array) *Array {
 	}
 	return result[0]
 }
+
+// nvfp4QMVDevice reports a device whose GatherQMM reduction the kernel
+// reproduces bit for bit (tests may widen it to check another device).
+var nvfp4QMVDevice = UsesM5MatrixKernels
+
+// nvfp4QMVMaxRoutes is the most routes one GatherNVFP4QMV call takes.
+const nvfp4QMVMaxRoutes = 64
+
+// NVFP4QMVMaxRoutes reports nvfp4QMVMaxRoutes for callers choosing a path.
+func NVFP4QMVMaxRoutes() int { return nvfp4QMVMaxRoutes }
+
+// NVFP4QMVSkip is the route ID GatherNVFP4QMV answers with zeros.
+const NVFP4QMVSkip = 0xffffffff
 
 func validNVFP4RouteIndices(indices *Array) bool {
 	return indices != nil && indices.NumDims() == 2 &&

@@ -2,6 +2,7 @@ package mlx
 
 import (
 	"math"
+	"os"
 	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
@@ -9,7 +10,7 @@ import (
 
 func TestGatherNVFP4QMV(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if !isM5MatrixDevice(kernelDevice()) {
+		if !nvfp4QMVTestDevice(t) {
 			t.Skip("requires qualified Metal NVFP4 matvec")
 		}
 		for _, width := range []int{2304, 1152} {
@@ -66,7 +67,7 @@ func TestGatherNVFP4QMV(t *testing.T) {
 
 func TestGatherNVFP4QMVRectangular(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if !isM5MatrixDevice(kernelDevice()) {
+		if !nvfp4QMVTestDevice(t) {
 			t.Skip("requires qualified Metal NVFP4 matvec")
 		}
 		Scoped(func() {
@@ -107,4 +108,99 @@ func TestGatherNVFP4QMVRectangular(t *testing.T) {
 			}
 		})
 	})
+}
+
+// Verify batches of 5-8 rows (33-64 routes) take the two-ballot path with an
+// eight-route tile; every kept route must match GatherQMM bit for bit, and
+// skipped routes must be zero.
+func TestGatherNVFP4QMVWide(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !nvfp4QMVTestDevice(t) {
+			t.Skip("requires qualified Metal NVFP4 matvec")
+		}
+		const topK, experts, width = 8, 40, 2304
+		for _, channels := range []int{2304, 67} {
+			for _, rows := range []int{4, 5, 7, 8} {
+				Scoped(func() {
+					routes := rows * topK
+					ids := make([]int32, routes)
+					for p := range ids {
+						// Hot experts repeat across rows (up to eight times), others are unique.
+						switch {
+						case p%topK < 3:
+							ids[p] = int32(p % topK)
+						default:
+							ids[p] = int32(3 + (p*7)%(experts-3))
+						}
+					}
+					words := make([]uint32, experts*channels*width/8)
+					blocks := make([]uint8, experts*channels*width/16)
+					for i := range words {
+						words[i] = uint32(i) * 2654435761
+					}
+					for i := range blocks {
+						blocks[i] = uint8((i * 19) % 127)
+					}
+					w := FromValues(words, experts, channels, width/8)
+					s := FromValues(blocks, experts, channels, width/16)
+					for _, inputRoutes := range []int{1, topK} {
+						data := make([]float32, rows*inputRoutes*width)
+						for i := range data {
+							data[i] = float32((i*17)%57-21) / float32(1+i%23)
+						}
+						x := FromValues(data, rows, inputRoutes, 1, width)
+						idx := FromValues(ids, rows, topK)
+						got := GatherNVFP4QMV(x, w, s, idx)
+						if got == nil {
+							t.Fatalf("rows %d, input routes %d did not dispatch", rows, inputRoutes)
+						}
+						ref := GatherQMM(x, w, s, nil, nil, idx, true, 16, 4, "nvfp4", nil, false)
+						actual, expected := got.Flatten(0, -1).Floats(), ref.Flatten(0, -1).Floats()
+						for i, y := range actual {
+							if math.Float32bits(y) != math.Float32bits(expected[i]) {
+								t.Fatalf("channels %d rows %d input routes %d: route %d channel %d: got %08x, want %08x",
+									channels, rows, inputRoutes, i/channels, i%channels, math.Float32bits(y), math.Float32bits(expected[i]))
+							}
+						}
+						// Skip every third route; the rest are unchanged.
+						skipped := make([]int32, routes)
+						for p := range skipped {
+							skipped[p] = ids[p]
+							if p%3 == 1 {
+								skipped[p] = -1
+							}
+						}
+						masked := GatherNVFP4QMV(x, w, s, FromValues(skipped, rows, topK)).Flatten(0, -1).Floats()
+						for i, y := range masked {
+							want := expected[i]
+							if (i/channels)%3 == 1 {
+								want = 0
+							}
+							if math.Float32bits(y) != math.Float32bits(want) {
+								t.Fatalf("skip: channels %d rows %d input routes %d: route %d channel %d: got %08x, want %08x",
+									channels, rows, inputRoutes, i/channels, i%channels, math.Float32bits(y), math.Float32bits(want))
+							}
+						}
+					}
+				})
+			}
+		}
+		if GatherNVFP4QMV(Zeros(DTypeFloat32, 9, 1, 1, 2304), Zeros(DTypeUint32, 4, 8, 288),
+			Zeros(DTypeUint8, 4, 8, 144), Zeros(DTypeUint32, 9, 8)) != nil {
+			t.Fatal("72 routes dispatched")
+		}
+	})
+}
+
+// MLX_NVFP4_QMV_ANY=1 runs the bitwise tests on any Metal device, to qualify one.
+func nvfp4QMVTestDevice(t *mlxthreadtest.T) bool {
+	name, arch := kernelDevice()
+	t.Logf("device %q (%s)", name, arch)
+	if os.Getenv("MLX_NVFP4_QMV_ANY") == "1" && MetalIsAvailable() {
+		previous := nvfp4QMVDevice
+		nvfp4QMVDevice = func() bool { return true }
+		t.Cleanup(func() { nvfp4QMVDevice = previous })
+		return true
+	}
+	return isM5MatrixDevice(name, arch)
 }
