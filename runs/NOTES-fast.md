@@ -107,3 +107,13 @@ Per forward (stages synced, so use the shares):
 - a service reinstall (ask first; drop QMV=on, which does nothing on the base M5);
 - the split prelude/coda visits;
 - quantized-KV attention for long contexts.
+
+## Service reinstalled at `363f4a3` (2026-11-28 night, user: "Yes, reinstall")
+
+- **Backup:** `~/.local/ollama-inkling-955309f.bak` (with the plist).
+- **Settings:** kept: auto:2320-13760, ctx 32768, tiered KV, visit taus, tile 1, lenient 0.1, cache 256, pool 64, LoRA pi.
+  - Removed `OLLAMA_INKLING_NVFP4_QMV` (`QMV= zsh install/install.sh`): it does nothing on the base M5.
+  - New defaults are live: the log shows `prefetch=tau:4:1`; SKIP_DROPPED is on by default.
+- **The first sanity chat stalled ~10 min:** the lid was closed (pmset: Clamshell Sleep 17:59:03 -> 18:08:59), not a bug. On rerun: correct (12:10), 21.9 tok/s.
+- **Service bench** (auto picked 4,062 MB, pressure normal): **21.30 / 22.84 tok/s** (effort none / high), 3.94 drafts and 3.34 tokens per round.
+  - The old build at 4,000 MB on the scratch server gave 21.87 / 21.99. At ~4 GB the gain is within noise (+/- ~1). The clear gain is at the 2,320 floor (+9%), where reads dominate.
