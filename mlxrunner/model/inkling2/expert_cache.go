@@ -55,6 +55,9 @@ type ExpertCacheStats struct {
 	InstallTime  time.Duration
 	HostTime     time.Duration
 	VisitSync    []time.Duration
+	// Segmented counts decode visits whose experts did not fit the slots
+	// (expertSlots.segmented) and Segments their segments (each one a sync).
+	Segmented, Segments uint64
 	// Per plan visit: read wait, experts loaded, and loaded experts the
 	// prefetch had staged or had in flight.
 	VisitReadWait   []time.Duration
@@ -244,6 +247,11 @@ func (c *expertCache) attach(m *targetModel) error {
 			if visit.layer == l {
 				weights[l]++
 			}
+		}
+		if weights[l] == 1 && c.cfg.EdgeSlots > 0 {
+			// Layers visited once (prelude and coda) take whole verify
+			// batches in one visit; EdgeSlots scales their share.
+			weights[l] *= c.cfg.EdgeSlots
 		}
 		if p := c.cfg.Plan.layer(l); p != nil && p.Slots > 0 {
 			weights[l] = float64(p.Slots)

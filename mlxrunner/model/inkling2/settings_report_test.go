@@ -85,7 +85,7 @@ func TestSettingsFromEnvAndModel(t *testing.T) {
 	check(envExpertMode, "exact", "model", "")
 	check(envThreshold, "0.1", "env", "expert mode is exact")
 	check(envFastPolicy, "substitute", "default", "expert mode is exact")
-	check(envPrefetch, "router", "default", "")
+	check(envPrefetch, "tau", "default", "")
 	check(envKV, "tiered", "env", "")
 	check(envKVQ8, "4096", "default", "")
 	check(envKVPin, "system,user", "default", "")

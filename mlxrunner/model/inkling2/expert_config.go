@@ -42,6 +42,8 @@ const (
 	envPrefetchCooc     = "OLLAMA_INKLING_PREFETCH_COOC"
 	envDirectSlots      = "OLLAMA_INKLING_DIRECT_SLOTS"
 	envOverlap          = "OLLAMA_INKLING_OVERLAP"
+	envSkipDropped      = "OLLAMA_INKLING_SKIP_DROPPED"
+	envEdgeSlots        = "OLLAMA_INKLING_EDGE_SLOTS"
 
 	// expertModeParameter is the Modelfile parameter (PARAMETER expert_mode
 	// exact|fast) read from the model's params layer at load.
@@ -130,6 +132,13 @@ type expertCacheConfig struct {
 	// finish (expert_slots.go overlapped). Same result; on by default; needs
 	// DirectSlots.
 	Overlap bool
+	// SkipDropped leaves the routes a threshold policy drops (weight 0) out
+	// of a decode visit's expert gathers instead of running them on a stand-in
+	// expert; their outputs are zeros either way. On by default.
+	SkipDropped bool
+	// EdgeSlots scales the slot share of layers visited once per forward
+	// (default 1: shares follow the visit counts).
+	EdgeSlots float64
 }
 
 type fastPolicy int
@@ -163,7 +172,7 @@ func (p fastPolicy) String() string {
 }
 
 func defaultExpertCacheConfig() expertCacheConfig {
-	return expertCacheConfig{RouteLogEvery: 64, Readers: 8, ReadChunkKB: 1024, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true, Overlap: true}
+	return expertCacheConfig{RouteLogEvery: 64, Readers: 8, ReadChunkKB: 1024, Promote: 4, FastTokens: 8, Threshold: defaultThresholdPolicy, Prefetch: defaultPrefetchConfig(), Events: true, DirectSlots: true, Overlap: true, SkipDropped: true}
 }
 
 // expertPlan is ~/.ollama/inkling/plan.json (or OLLAMA_INKLING_EXPERT_PLAN):
@@ -336,6 +345,22 @@ func loadExpertCacheConfig(params map[string]any) (expertCacheConfig, bool, erro
 		cfg.Overlap = false
 	default:
 		return cfg, false, fmt.Errorf("%s=%q: want on or off", envOverlap, v)
+	}
+	switch v := os.Getenv(envSkipDropped); v {
+	case "":
+	case "1", "on", "true":
+		cfg.SkipDropped = true
+	case "0", "off", "false":
+		cfg.SkipDropped = false
+	default:
+		return cfg, false, fmt.Errorf("%s=%q: want on or off", envSkipDropped, v)
+	}
+	if v := os.Getenv(envEdgeSlots); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || !(f > 0 && f <= 10) {
+			return cfg, false, fmt.Errorf("%s=%q: want a number in (0, 10]", envEdgeSlots, v)
+		}
+		cfg.EdgeSlots = f
 	}
 	cfg.Prefetch.NSet = os.Getenv(envPrefetchN) != ""
 	return cfg, cfg.BudgetBytes > 0, nil

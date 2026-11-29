@@ -424,9 +424,12 @@ func (s *expertSlots) overlapped(e routedExperts, flat, weights *mlx.Array, ids 
 		return nil
 	}
 	routed := slices.Clone(ids)
-	var first, second []int32
+	skip := s.cache.cfg.SkipDropped
+	var first, second, dropped []int32
 	for p := range ids {
 		switch {
+		case !keep[p] && skip:
+			dropped = append(dropped, int32(p))
 		case !keep[p]:
 			routed[p] = anchor
 			first = append(first, int32(p))
@@ -440,16 +443,53 @@ func (s *expertSlots) overlapped(e routedExperts, flat, weights *mlx.Array, ids 
 	mlx.AsyncEval(outA)
 	s.loadWith(need, views, true)
 	outB, orderB := s.routeOutputs(e, flat, weights, routed, second, false)
-	routeOrder := append(orderA, orderB...)
-	inverse := make([]uint32, len(routeOrder))
-	for i, p := range routeOrder {
-		inverse[p] = uint32(i)
-	}
 	rows, width := flat.Dim(0), flat.Dim(1)
 	c := s.cache
 	c.overlapVisits++
-	down := mlx.Take(mlx.Concatenate([]*mlx.Array{outA, outB}, 0), mlx.FromValues(inverse, len(inverse)), 0).Reshape(rows, e.topK, width)
+	return assembleRoutes(e, flat, []*mlx.Array{outA, outB}, [][]int32{orderA, orderB}, dropped, rows, width)
+}
+
+// assembleRoutes puts route outputs computed in pieces back in routing order
+// ([rows, topK, width]; dropped routes are zeros) and sums each token's
+// routes, as combine does.
+func assembleRoutes(e routedExperts, flat *mlx.Array, outputs []*mlx.Array, orders [][]int32, dropped []int32, rows, width int) *mlx.Array {
+	total := len(dropped)
+	for _, order := range orders {
+		total += len(order)
+	}
+	inverse := make([]uint32, total)
+	n := 0
+	for _, order := range orders {
+		for _, p := range order {
+			inverse[p] = uint32(n)
+			n++
+		}
+	}
+	parts := slices.Clone(outputs)
+	if len(dropped) != 0 {
+		for _, p := range dropped {
+			inverse[p] = uint32(n)
+		}
+		parts = append(parts, mlx.Zeros(outputs[0].DType(), 1, width))
+	}
+	down := mlx.Take(mlx.Concatenate(parts, 0), mlx.FromValues(inverse, len(inverse)), 0).Reshape(rows, e.topK, width)
 	return mlx.Sum(down, 1, false).AsType(flat.DType())
+}
+
+// keptOutputs runs only the kept routes of a visit whose experts are
+// resident (ungrouped decode); dropped routes add zeros. Each kept route uses
+// the same kernels as combine, so the sum is unchanged.
+func (s *expertSlots) keptOutputs(e routedExperts, flat, weights *mlx.Array, ids []int32, keep []bool) *mlx.Array {
+	var kept, dropped []int32
+	for p := range ids {
+		if keep[p] {
+			kept = append(kept, int32(p))
+		} else {
+			dropped = append(dropped, int32(p))
+		}
+	}
+	out, order := s.routeOutputs(e, flat, weights, ids, kept, false)
+	return assembleRoutes(e, flat, []*mlx.Array{out}, [][]int32{order}, dropped, flat.Dim(0), flat.Dim(1))
 }
 
 // load makes every expert of need resident, evicting the least recently used
@@ -614,6 +654,17 @@ func (s *expertSlots) adopt(slot, expert int) {
 // the same kernels as in the full model, and the routes are summed per token
 // in their original order, so the result is unchanged.
 func (s *expertSlots) segmented(e routedExperts, flat, weights *mlx.Array, ids []int32, need []int32, grouped bool) *mlx.Array {
+	return s.segmentedRoutes(e, flat, weights, ids, nil, need, grouped)
+}
+
+// segmentedKept is segmented for an ungrouped decode visit that runs only its
+// kept routes; dropped routes add zeros.
+func (s *expertSlots) segmentedKept(e routedExperts, flat, weights *mlx.Array, ids []int32, keep []bool, need []int32) *mlx.Array {
+	return s.segmentedRoutes(e, flat, weights, ids, keep, need, false)
+}
+
+// segmentedRoutes runs the routes keep marks (all routes when keep is nil).
+func (s *expertSlots) segmentedRoutes(e routedExperts, flat, weights *mlx.Array, ids []int32, keep []bool, need []int32, grouped bool) *mlx.Array {
 	unpinned := 0
 	for slot := range s.slots {
 		if !s.pinned[slot] {
@@ -652,15 +703,30 @@ func (s *expertSlots) segmented(e routedExperts, flat, weights *mlx.Array, ids [
 		used += cost
 	}
 	segments = append(segments, current)
+	s.cache.statsMu.Lock()
+	s.cache.stats.Segmented++
+	s.cache.stats.Segments += uint64(len(segments))
+	s.cache.statsMu.Unlock()
 
 	rows, width := flat.Dim(0), flat.Dim(1)
 	var outputs []*mlx.Array
-	var routeOrder []int32
+	var orders [][]int32
+	var dropped []int32
+	if keep != nil {
+		for p := range ids {
+			if !keep[p] {
+				dropped = append(dropped, int32(p))
+			}
+		}
+	}
 	for _, segment := range segments {
 		slices.Sort(segment)
 		s.load(segment)
 		var routes []int32
 		for p, id := range ids {
+			if keep != nil && !keep[p] {
+				continue
+			}
 			if _, ok := slices.BinarySearch(segment, id); ok {
 				routes = append(routes, int32(p))
 			}
@@ -670,14 +736,9 @@ func (s *expertSlots) segmented(e routedExperts, flat, weights *mlx.Array, ids [
 		mlx.Eval(out)
 		s.setMarker(out)
 		outputs = append(outputs, out)
-		routeOrder = append(routeOrder, order...)
+		orders = append(orders, order)
 	}
-	inverse := make([]uint32, len(routeOrder))
-	for i, p := range routeOrder {
-		inverse[p] = uint32(i)
-	}
-	down := mlx.Take(mlx.Concatenate(outputs, 0), mlx.FromValues(inverse, len(inverse)), 0).Reshape(rows, e.topK, width)
-	return mlx.Sum(down, 1, false).AsType(flat.DType())
+	return assembleRoutes(e, flat, outputs, orders, dropped, rows, width)
 }
 
 // routeOutputs computes the down projections [len(routes), width] of the

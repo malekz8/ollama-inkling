@@ -43,6 +43,12 @@ const (
 	prefetchRouter
 	prefetchCooc
 	prefetchBoth
+	// prefetchTau is the router look-ahead per row: each row's predicted
+	// top-k, normalized as the router normalizes them, and only the misses
+	// whose predicted weight passes that row's fetch threshold (the target
+	// visit's tau for the first row, the draft-row tau for a verify
+	// forward's draft rows). Up to N experts per row, ranked by weight.
+	prefetchTau
 )
 
 func (p prefetchPredictor) String() string {
@@ -53,25 +59,31 @@ func (p prefetchPredictor) String() string {
 		return "cooc"
 	case prefetchBoth:
 		return "both"
+	case prefetchTau:
+		return "tau"
 	}
 	return "off"
 }
 
-func (p prefetchPredictor) router() bool { return p == prefetchRouter || p == prefetchBoth }
-func (p prefetchPredictor) cooc() bool   { return p == prefetchCooc || p == prefetchBoth }
+func (p prefetchPredictor) router() bool {
+	return p == prefetchRouter || p == prefetchBoth || p == prefetchTau
+}
+func (p prefetchPredictor) cooc() bool { return p == prefetchCooc || p == prefetchBoth }
 
 func parsePrefetchPredictor(s string) (prefetchPredictor, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "off", "0", "none", "false":
 		return prefetchOff, nil
-	case "", "router", "on", "1", "true":
+	case "router":
 		return prefetchRouter, nil
+	case "", "on", "1", "true", "tau":
+		return prefetchTau, nil
 	case "cooc":
 		return prefetchCooc, nil
 	case "both":
 		return prefetchBoth, nil
 	}
-	return prefetchOff, fmt.Errorf("%s=%q: want off, router, cooc or both", envPrefetch, s)
+	return prefetchOff, fmt.Errorf("%s=%q: want off, router, cooc, both or tau", envPrefetch, s)
 }
 
 type prefetchConfig struct {
@@ -96,8 +108,12 @@ type prefetchConfig struct {
 // (2026-11-21, 1.5 GB budget, threshold weight 0.08): read wait 50.8 -> 30.4
 // ms/token, 139 -> 120 ms/token, recall 75%, 45 wasted reads per token. N 16
 // and the co-occurrence predictor wasted more reads than they saved.
+//
+// The per-row, threshold-aware look-ahead (tau) replaced it as the default on
+// 2026-11-28 (2,320 MB, oQ4e): verify recall 0.25 -> 0.70, identical KLD,
+// real chat +9% with OLLAMA_INKLING_SKIP_DROPPED (runs/NOTES-fast.md).
 func defaultPrefetchConfig() prefetchConfig {
-	return prefetchConfig{Predictor: prefetchRouter, N: 8, Depth: 1, PoolBytes: 128e6, DecayTokens: 128}
+	return prefetchConfig{Predictor: prefetchTau, N: 8, Depth: 1, PoolBytes: 128e6, DecayTokens: 128}
 }
 
 // Each wrong guess costs one expert read, so larger experts want fewer
@@ -140,10 +156,10 @@ func ParsePrefetchSetting(spec string, n, depth int) (PrefetchSetting, error) {
 	parts := strings.Split(strings.TrimSpace(spec), ":")
 	var err error
 	if cfg.Predictor, err = parsePrefetchPredictor(parts[0]); err != nil || parts[0] == "" {
-		return PrefetchSetting{}, fmt.Errorf("prefetch %q: want off, router, cooc or both[:N[:depth]]", spec)
+		return PrefetchSetting{}, fmt.Errorf("prefetch %q: want off, router, cooc, both or tau[:N[:depth]]", spec)
 	}
 	if len(parts) > 3 || (cfg.Predictor == prefetchOff && len(parts) > 1) {
-		return PrefetchSetting{}, fmt.Errorf("prefetch %q: want off, router, cooc or both[:N[:depth]]", spec)
+		return PrefetchSetting{}, fmt.Errorf("prefetch %q: want off, router, cooc, both or tau[:N[:depth]]", spec)
 	}
 	for i, dst := range []*int{&cfg.N, &cfg.Depth} {
 		if len(parts) > i+1 {
@@ -385,6 +401,12 @@ func (p *prefetcher) routerScores(visit int) []*mlx.Array {
 		layer := &m.Layers[m.plan[t].layer]
 		x := modelRMS(p.ffnInput, layer.feedForwardNorm(), m.config.NormEps).Reshape(-1, m.config.HiddenSize).AsType(mlx.DTypeFloat32)
 		logits := mlx.Matmul(x, layer.FeedForward.Router.AsType(mlx.DTypeFloat32).Transpose(1, 0))
+		if p.cfg.Predictor == prefetchTau {
+			// [2*rows, experts]: each row's selection score, then its sigmoid
+			// (the routing weights are the chosen sigmoids, normalized).
+			out[i] = mlx.Concatenate([]*mlx.Array{routerSelection(logits, layer.FeedForward.Bias), logits.Sigmoid()}, 0)
+			continue
+		}
 		out[i] = mlx.Mean(routerSelection(logits, layer.FeedForward.Bias), 0, false)
 	}
 	return out
@@ -466,7 +488,10 @@ func (p *prefetcher) observe(s *expertSlots, ids []int32, w []float32, rows int,
 		var router, cooc []float32
 		var lists [2][]int
 		var ranks [2][]int
-		if p.cfg.Predictor.router() && i < len(scores) && scores[i] != nil {
+		if p.cfg.Predictor == prefetchTau && i < len(scores) && scores[i] != nil {
+			router = scores[i].Floats()
+			lists[0] = p.tauList(router, t, k, skip)
+		} else if p.cfg.Predictor.router() && i < len(scores) && scores[i] != nil {
 			router = scores[i].Floats()
 			lists[0], ranks[0] = topN(router, p.cfg.N, skip, false)
 		}
@@ -505,6 +530,85 @@ func (p *prefetcher) observe(s *expertSlots, ids []int32, w []float32, rows int,
 		}
 	}
 	p.ffnInput = nil
+}
+
+// tauList is the tau predictor's list for target visit t from the
+// look-ahead scores ([2*rows, experts], see routerScores): per row, the
+// predicted top-k by selection score, each weight its sigmoid over the sum
+// of the k sigmoids; the experts skip does not leave out whose weight passes
+// the row's fetch threshold, at most N per row, by weight (max over rows).
+func (p *prefetcher) tauList(scores []float32, t, k int, skip func(int) bool) []int {
+	e := p.c.experts
+	rows := len(scores) / (2 * e)
+	if rows < 1 || k < 1 || k > e {
+		return nil
+	}
+	policy := p.c.cfg.Threshold.at(t)
+	if policy.Rule != thresholdWeight {
+		return topNRows(scores[:rows*e], rows, e, p.cfg.N, skip)
+	}
+	draft := p.c.cfg.DraftRows
+	best := map[int]float64{}
+	order := make([]int, e)
+	var picked []int
+	for row := range rows {
+		sel, sig := scores[row*e:(row+1)*e], scores[(rows+row)*e:(rows+row+1)*e]
+		for x := range order {
+			order[x] = x
+		}
+		slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(sel[b], sel[a]) })
+		var sum float64
+		for _, x := range order[:k] {
+			sum += float64(sig[x])
+		}
+		tau := policy.Tau
+		if row > 0 && p.c.verify.on && draft.On {
+			tau = max(tau, draft.Tau)
+		}
+		picked = picked[:0]
+		for _, x := range order[:k] {
+			w := float64(sig[x]) / max(sum, 1e-30)
+			if skip(x) || (tau > 0 && (tau >= 1 || w < tau)) {
+				continue
+			}
+			picked = append(picked, x)
+		}
+		slices.SortStableFunc(picked, func(a, b int) int {
+			return cmp.Compare(float64(sig[b]), float64(sig[a]))
+		})
+		for _, x := range picked[:min(len(picked), p.cfg.N)] {
+			w := float64(sig[x]) / max(sum, 1e-30)
+			best[x] = max(best[x], w)
+		}
+	}
+	out := make([]int, 0, len(best))
+	for x := range best {
+		out = append(out, x)
+	}
+	slices.SortFunc(out, func(a, b int) int {
+		if c := cmp.Compare(best[b], best[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	return out
+}
+
+// topNRows is the union of each row's top n by score, for rules other than
+// the weight threshold.
+func topNRows(scores []float32, rows, e, n int, skip func(int) bool) []int {
+	seen := map[int]bool{}
+	var out []int
+	for row := range rows {
+		list, _ := topN(scores[row*e:(row+1)*e], n, skip, false)
+		for _, x := range list {
+			if !seen[x] {
+				seen[x] = true
+				out = append(out, x)
+			}
+		}
+	}
+	return out
 }
 
 // topN returns the top n experts by score (ties to the lower id) without

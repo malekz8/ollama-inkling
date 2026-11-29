@@ -39,7 +39,7 @@ func withPrefetch(t fataler, cfg expertCacheConfig, spec string) expertCacheConf
 
 func TestPrefetchConfig(t *testing.T) {
 	for spec, want := range map[string]string{
-		"off": "off", "router": "router:8:1", "cooc:16": "cooc:16:1", "both:4:2": "both:4:2",
+		"off": "off", "router": "router:8:1", "cooc:16": "cooc:16:1", "both:4:2": "both:4:2", "tau:4": "tau:4:1",
 	} {
 		p, err := ParsePrefetchSetting(spec, 0, 0)
 		if err != nil || p.String() != want {
@@ -59,7 +59,7 @@ func TestPrefetchConfig(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(envExpertMode, "")
 	cfg, _, err := loadExpertCacheConfig(nil)
-	if err != nil || cfg.Prefetch.String() != "router:8:1" || cfg.Prefetch.PoolBytes != 128e6 {
+	if err != nil || cfg.Prefetch.String() != "tau:8:1" || cfg.Prefetch.PoolBytes != 128e6 {
 		t.Fatalf("default prefetch: %+v %v", cfg.Prefetch, err)
 	}
 	t.Setenv(envPrefetch, "router")

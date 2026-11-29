@@ -412,6 +412,8 @@ type PolicyResult struct {
 	SyncsPerToken      float64   `json:"syncs_per_token"`
 	SyncWaitMs         float64   `json:"sync_wait_ms_per_token"`
 	HostMs             float64   `json:"host_ms_per_token"`
+	SegmentedPerFwd    float64   `json:"segmented_visits_per_forward"`
+	SegmentsPerFwd     float64   `json:"segments_per_forward"`
 	InstallMs          float64   `json:"install_ms_per_token"`
 	VisitSyncMs        []float64 `json:"visit_sync_ms_per_token,omitempty"`
 	VisitReadWaitMs    []float64 `json:"visit_read_wait_ms_per_token,omitempty"`
@@ -799,6 +801,8 @@ func subStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.RoutingSyncs -= b.RoutingSyncs
 	a.SyncWait -= b.SyncWait
 	a.HostTime -= b.HostTime
+	a.Segmented -= b.Segmented
+	a.Segments -= b.Segments
 	a.InstallTime -= b.InstallTime
 	a.VisitSync = combineVisitSync(a.VisitSync, b.VisitSync, -1)
 	a.VisitReadWait = combineVisitSync(a.VisitReadWait, b.VisitReadWait, -1)
@@ -828,6 +832,8 @@ func addStats(a, b ExpertCacheStats) ExpertCacheStats {
 	a.RoutingSyncs += b.RoutingSyncs
 	a.SyncWait += b.SyncWait
 	a.HostTime += b.HostTime
+	a.Segmented += b.Segmented
+	a.Segments += b.Segments
 	a.InstallTime += b.InstallTime
 	a.VisitSync = combineVisitSync(a.VisitSync, b.VisitSync, 1)
 	a.VisitReadWait = combineVisitSync(a.VisitReadWait, b.VisitReadWait, 1)
@@ -860,6 +866,10 @@ func (t *TeacherForced) newResult(p string, h refHeader, elapsed time.Duration, 
 	ms := func(d time.Duration) float64 { return s.PerToken(float64(d.Microseconds()) / 1e3) }
 	r.SyncsPerToken = s.PerToken(float64(s.RoutingSyncs))
 	r.SyncWaitMs, r.HostMs, r.InstallMs = ms(s.SyncWait), ms(s.HostTime), ms(s.InstallTime)
+	if s.Forwards > 0 {
+		r.SegmentedPerFwd = float64(s.Segmented) / float64(s.Forwards)
+		r.SegmentsPerFwd = float64(s.Segments) / float64(s.Forwards)
+	}
 	for _, d := range s.VisitSync {
 		r.VisitSyncMs = append(r.VisitSyncMs, ms(d))
 	}

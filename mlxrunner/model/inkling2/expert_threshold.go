@@ -342,6 +342,13 @@ func (s *expertSlots) thresholdForward(e routedExperts, flat, selection, logits 
 		left := mlx.Maximum(mlx.Sum(kept, -1, true), mlx.MulScalar(total, 1e-3))
 		kept = mlx.Mul(kept, mlx.Div(total, left))
 	}
+	if !grouped && c.cfg.SkipDropped && len(need) != 0 {
+		if s.fits(need) {
+			s.load(need)
+			return s.keptOutputs(e, flat, kept, ids, keep)
+		}
+		return s.segmentedKept(e, flat, kept, ids, keep, need)
+	}
 	if s.fits(need) {
 		s.load(need)
 		return e.combine(flat, s.slotArray(ids, rows, k, keep), kept, grouped)

@@ -49,6 +49,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"time"
@@ -114,7 +115,20 @@ func main() {
 	flag.StringVar(&o.buckets, "buckets", "4096,12288", "position bucket boundaries for the per-bucket report")
 	flag.StringVar(&o.generate, "generate", "", "greedy generation mode: JSON file {\"segments\": [context, question...]} (see runs/needle.py)")
 	flag.IntVar(&o.maxNew, "max-new", 24, "generation mode: tokens per answer at most")
+	cpuProfile := flag.String("cpuprofile", "", "write a Go CPU profile of the whole run to this file")
 	flag.Parse()
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		defer pprof.StopCPUProfile()
+	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	if err := run(o); err != nil {
 		fmt.Fprintln(os.Stderr, "inkling-kld:", err)
@@ -354,8 +368,8 @@ func evaluate(o options, policies []inkling2.ExpertPolicy, prefetch []inkling2.P
 				sp.Forwards, float64(sp.Visits)/float64(sp.Forwards), per(sp.Pre), per(sp.Attention), per(sp.FFNInput), r.SyncWaitMs, per(sp.MoE), per(sp.Tail),
 				r.MsPerToken-parts-r.ReadWaitMs-r.HostMs-r.InstallMs, r.ReadWaitMs, r.HostMs)
 		}
-		fmt.Fprintf(os.Stderr, "  profile per token: %.1f routing syncs, GPU wait at syncs %.1f ms, host %.1f ms, installs %.1f ms, read wait %.1f ms, rest (graph build + final eval) %.1f ms\n",
-			r.SyncsPerToken, r.SyncWaitMs, r.HostMs, r.InstallMs, r.ReadWaitMs, r.MsPerToken-r.SyncWaitMs-r.HostMs-r.InstallMs-r.ReadWaitMs)
+		fmt.Fprintf(os.Stderr, "  profile per token: %.1f routing syncs, GPU wait at syncs %.1f ms, host %.1f ms, installs %.1f ms, read wait %.1f ms, rest (graph build + final eval) %.1f ms; per forward %.1f segmented visits, %.1f segments\n",
+			r.SyncsPerToken, r.SyncWaitMs, r.HostMs, r.InstallMs, r.ReadWaitMs, r.MsPerToken-r.SyncWaitMs-r.HostMs-r.InstallMs-r.ReadWaitMs, r.SegmentedPerFwd, r.SegmentsPerFwd)
 		_, err := f.Write(append(data, '\n'))
 		return err
 	})
